@@ -5,6 +5,13 @@ enum HealthAccessError {
     static let missingCapabilityCode = "HEALTH_SIGNING_ENTITLEMENT"
     static let signingMessage = "当前安装包的签名缺少健康数据授权。请用保留 HealthKit 授权的签名和描述文件重新签名安装，再回来请求权限。仅在系统设置中开启权限无法修复；手动记录仍可使用。"
 
+    /// HKStatisticsQuery 在时间窗内没有任何样本时会返回 errorNoData，而不是空结果。
+    /// 这属于“当天没有这项数据”，必须按缺测处理，不能让整天乃至整次刷新失败。
+    static func isNoData(_ error: Error) -> Bool {
+        let value = error as NSError
+        return value.domain == HKErrorDomain && value.code == HKError.errorNoData.rawValue
+    }
+
     static func translated(_ error: Error) -> Error {
         let value = error as NSError
         guard value.domain == HKErrorDomain else { return error }

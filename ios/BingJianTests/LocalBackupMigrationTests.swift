@@ -3,6 +3,44 @@ import XCTest
 @testable import BingJian
 
 final class LocalBackupMigrationTests: XCTestCase {
+    func testPrivateProfileRestoresOnlyFromVerifiedLocalVersionAfterPreview() async throws {
+        let store = try LocalDatabase(namespace: "backup-personal-" + UUID().uuidString)
+        let directory = await store.directory
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root); try? FileManager.default.removeItem(at: directory) }
+        let password = "fixture-backup-password"
+        let avatar = Data([0xff, 0xd8, 0xff, 0xd9])
+        let backup = LocalBackupService(directory: root, password: password)
+        try await store.savePersonalInformation(displayName: "本机资料", sex: "female", avatarData: avatar, avatarChanged: true, deviceId: "fixture")
+        let entry = try await backup.create(store: store)
+        let stalePreview = try await backup.open(entry, store: store)
+        defer { try? FileManager.default.removeItem(at: stalePreview.temporaryDirectory) }
+        let external = try await LocalArchive.export(store: store, password: password, includePhotos: true, userId: directory.lastPathComponent)
+        defer { try? FileManager.default.removeItem(at: external.deletingLastPathComponent()) }
+        let externalContent = try await LocalArchive.open(external, password: password)
+        defer { try? FileManager.default.removeItem(at: externalContent.temporaryDirectory) }
+        XCTAssertNil(externalContent.manifest["local_personal_info"])
+
+        try await store.savePersonalInformation(displayName: "本机资料", sex: "other", avatarData: nil, avatarChanged: true, deviceId: "fixture")
+        do {
+            _ = try await store.importArchive(stalePreview, preferIncoming: true, restoreDeleted: false, deviceId: "fixture")
+            XCTFail("不能覆盖预览后编辑的个人信息")
+        } catch { XCTAssertEqual((error as? APIError)?.code, "MIGRATION_TARGET_CHANGED") }
+
+        let fresh = try await backup.open(entry, store: store)
+        defer { try? FileManager.default.removeItem(at: fresh.temporaryDirectory) }
+        _ = try await store.importArchive(fresh, preferIncoming: false, restoreDeleted: false, deviceId: "fixture")
+        let merged = try await store.personalInformation()
+        XCTAssertEqual(merged.sex, "other")
+        XCTAssertEqual(merged.avatarData, avatar)
+        let replacement = try await backup.open(entry, store: store)
+        defer { try? FileManager.default.removeItem(at: replacement.temporaryDirectory) }
+        _ = try await store.importArchive(replacement, preferIncoming: true, restoreDeleted: false, deviceId: "fixture")
+        let restored = try await store.personalInformation()
+        XCTAssertEqual(restored.sex, "female")
+        XCTAssertNotEqual(restored.revision, merged.revision)
+    }
+
     func testManifestFailuresDoNotPublishOrphansOrDamageEarlierBackupsAndRetrySucceeds() async throws {
         let store = try LocalDatabase(namespace: "backup-publish-" + UUID().uuidString.lowercased())
         let directory = await store.directory

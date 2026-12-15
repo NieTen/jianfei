@@ -56,6 +56,34 @@ private actor SyncBacklogGate {
     }
 }
 
+private actor SyncRecordRecoveryProbe {
+    let accepted: AppRecord
+    var changeIDs: [String] = []
+    init(accepted: AppRecord) { self.accepted = accepted }
+
+    func response(_ request: LocalHTTPRequest) throws -> LocalHTTPResponse {
+        var result: JSONValue
+        switch request.path {
+        case "/api/v1/capabilities":
+            result = .object(["instance_id": .string("fixture-instance"), "epoch": .string("fixture-epoch")])
+        case "/api/v1/sync/push":
+            let body = try JSONDecoder().decode(JSONObject.self, from: request.body)
+            let mutation = try XCTUnwrap(body.objects("changes").first)
+            changeIDs.append(mutation.text("change_id"))
+            let receipt: JSONObject = changeIDs.count == 1
+                ? ["change_id": .string(mutation.text("change_id")), "status": .string("rejected"),
+                   "message": .string("合成临时失败"), "retryable": .bool(true)]
+                : ["change_id": .string(mutation.text("change_id")), "status": .string("accepted"),
+                   "entity": .object(try Codec.object(accepted))]
+            result = .object(["results": .array([.object(receipt)])])
+        case let path where path.hasPrefix("/api/v1/sync/pull"):
+            result = .object(["entities": .array([]), "cursor": .string("fixture-cursor"), "has_more": .bool(false)])
+        default: return LocalHTTPResponse(status: 500, body: Data())
+        }
+        return LocalHTTPResponse(status: 200, body: try JSONEncoder().encode(result))
+    }
+}
+
 private final class SyncBacklogSession {
     let api: APIClient
     private let defaults: UserDefaults
@@ -79,6 +107,116 @@ private final class SyncBacklogSession {
 }
 
 final class SyncBacklogTests: XCTestCase {
+    func testOnlyTransientErrorsScheduleBoundedAutomaticRetry() {
+        XCTAssertTrue(AutomaticSyncRetry.permits(URLError(.timedOut)))
+        XCTAssertTrue(AutomaticSyncRetry.permits(URLError(.notConnectedToInternet)))
+        XCTAssertTrue(AutomaticSyncRetry.permits(APIError(code: "TEMPORARY", message: "", retryable: true)))
+        for error in [URLError(.cancelled), URLError(.serverCertificateUntrusted), URLError(.badURL)] {
+            XCTAssertFalse(AutomaticSyncRetry.permits(error))
+        }
+        for code in ["AUTH_REQUIRED", "ACCOUNT_CHANGED", "GENERATION_CHANGED", "SERVER_CHANGED", "VALIDATION_FAILED"] {
+            XCTAssertFalse(AutomaticSyncRetry.permits(APIError(code: code, message: "")))
+        }
+        XCTAssertEqual(AutomaticSyncRetry.delay(afterFailures: 1), 5)
+        XCTAssertGreaterThan(AutomaticSyncRetry.delay(afterFailures: 2), AutomaticSyncRetry.delay(afterFailures: 1))
+        XCTAssertEqual(AutomaticSyncRetry.delay(afterFailures: 10_000), 300)
+    }
+
+    func testRetryableReceiptPreservesMutationAndUnresolvedVersionsUntilSuccessfulRetry() async throws {
+        let fixture = try await LocalSQLiteFixture()
+        let local = try AppRecord(kind: "weight", day: "2026-11-21", value: WeightEntry(weightKg: 70))
+        var remote = local; remote.version = 2; remote.payload = try Codec.object(WeightEntry(weightKg: 75))
+        try await fixture.store.save(local, deviceId: "fixture-device")
+        try await fixture.store.addConflict(entityId: local.id, remote: remote, message: "合成两端修改")
+        let conflictingQueue = try fixture.texts("SELECT change_id||document FROM outbox WHERE state='conflict'")
+        var incoming = try AppRecord(kind: "weight", day: "2026-11-20", value: WeightEntry(weightKg: 72))
+        try await fixture.store.save(incoming, deviceId: "fixture-device")
+        let pendingQueue = try fixture.texts("SELECT change_id||document FROM outbox WHERE state='pending'")
+        incoming.version = 1
+        let probe = SyncRecordRecoveryProbe(accepted: incoming)
+        let server = try LocalHTTPTestServer(handler: { request in
+            do { return try await probe.response(request) }
+            catch { return LocalHTTPResponse(status: 500, body: Data()) }
+        })
+        defer { server.stop() }
+        let session = try SyncBacklogSession(port: await server.start())
+        try await session.prepare(fixture.store)
+        let engine = SyncEngine(api: session.api, store: fixture.store)
+        let first = try await engine.synchronize()
+        XCTAssertTrue(first.hasRetryableFailure)
+        XCTAssertEqual(first.failed, 1)
+        XCTAssertEqual(try fixture.texts("SELECT change_id||document FROM outbox WHERE state='pending'"), pendingQueue)
+        let second = try await engine.synchronize()
+        XCTAssertFalse(second.hasRetryableFailure)
+        XCTAssertEqual(second.uploaded, 1)
+        let ids = await probe.changeIDs
+        XCTAssertEqual(ids.count, 2); XCTAssertEqual(Set(ids).count, 1, "重试沿用幂等变更标识")
+        XCTAssertEqual(try fixture.texts("SELECT change_id||document FROM outbox WHERE state='conflict'"), conflictingQueue)
+        let preserved = try await fixture.store.conflict(local.id)
+        XCTAssertEqual(preserved?.local.payload, local.payload)
+        XCTAssertEqual(preserved?.remote, remote)
+        let hasConflicts = try await fixture.store.hasRecordVersionConflicts()
+        XCTAssertTrue(hasConflicts)
+        XCTAssertEqual(try fixture.scalar("SELECT COUNT(id) FROM records"), 2)
+    }
+
+    func testStaleVersionChoiceCannotOverwriteNewEditsAndExplicitMergeRemainsPossible() async throws {
+        let fixture = try await LocalSQLiteFixture()
+        var local = try AppRecord(kind: "weight", day: "2026-11-21", value: WeightEntry(weightKg: 70))
+        local.version = 1
+        var remote = local; remote.version = 2; remote.payload = try Codec.object(WeightEntry(weightKg: 71))
+        try await fixture.store.save(local, deviceId: "fixture-device")
+        try await fixture.store.addConflict(entityId: local.id, remote: remote, message: "合成修改")
+        let openedValue = try await fixture.store.conflict(local.id)
+        let opened = try XCTUnwrap(openedValue)
+        local.payload = try Codec.object(WeightEntry(weightKg: 72))
+        try await fixture.store.save(local, deviceId: "fixture-device")
+        let beforeRows = try fixture.texts("SELECT id||document FROM records")
+        let beforeQueue = try fixture.texts("SELECT change_id||document||state FROM outbox ORDER BY change_id")
+        for keepLocal in [false, true] {
+            do { try await fixture.store.resolve(opened, keepLocal: keepLocal, deviceId: "fixture-device"); XCTFail("过期选择必须被拒绝") }
+            catch { XCTAssertEqual((error as? APIError)?.code, "RECORD_VERSION_CHANGED") }
+        }
+        XCTAssertEqual(try fixture.texts("SELECT id||document FROM records"), beforeRows)
+        XCTAssertEqual(try fixture.texts("SELECT change_id||document||state FROM outbox ORDER BY change_id"), beforeQueue)
+        let updatedValue = try await fixture.store.conflict(local.id)
+        let updated = try XCTUnwrap(updatedValue)
+        remote.version = 3
+        try await fixture.store.addConflict(entityId: local.id, remote: remote, message: "合成又一次修改")
+        do { try await fixture.store.resolve(updated, keepLocal: false, deviceId: "fixture-device"); XCTFail("云端版本变化也不能静默覆盖") }
+        catch { XCTAssertEqual((error as? APIError)?.code, "RECORD_VERSION_CHANGED") }
+        let currentValue = try await fixture.store.conflict(local.id)
+        var current = try XCTUnwrap(currentValue)
+        let expected = current.local
+        current.local.payload = try Codec.object(WeightEntry(weightKg: 73))
+        try await fixture.store.resolve(current, keepLocal: true, deviceId: "fixture-device", expectedLocal: expected)
+        let saved = try await fixture.store.record(local.id)
+        XCTAssertEqual(saved?.decode(WeightEntry.self)?.weightKg, 73)
+        XCTAssertEqual(saved?.version, 3)
+        let hasConflicts = try await fixture.store.hasRecordVersionConflicts()
+        XCTAssertFalse(hasConflicts)
+        XCTAssertEqual(try fixture.scalar("SELECT COUNT(change_id) FROM outbox WHERE state='pending'"), 1)
+    }
+
+    func testPermanentRejectionRetainsRecordAndEditingCreatesFreshMutation() async throws {
+        let fixture = try await LocalSQLiteFixture()
+        var record = try AppRecord(kind: "weight", day: "2026-11-21", value: WeightEntry(weightKg: 70))
+        try await fixture.store.save(record, deviceId: "fixture-device")
+        let first = try await fixture.store.nextBatch()
+        let rejected = try XCTUnwrap(first.first)
+        try await fixture.store.reject(changeId: rejected.changeId, message: "合成字段规则不通过", retryable: false)
+        let automatic = try await fixture.store.nextBatch()
+        XCTAssertTrue(automatic.isEmpty, "永久失败不能无限自动重试")
+        let kept = try await fixture.store.record(record.id)
+        XCTAssertEqual(kept?.payload, record.payload)
+        record.payload = try Codec.object(WeightEntry(weightKg: 71))
+        try await fixture.store.save(record, deviceId: "fixture-device")
+        let edited = try await fixture.store.nextBatch()
+        XCTAssertEqual(edited.count, 1)
+        XCTAssertNotEqual(edited.first?.changeId, rejected.changeId)
+        XCTAssertEqual(edited.first?.payload, record.payload)
+    }
+
     func testLargeExecutionQueriesOnlyDecodeBoundedBodiesAndEligiblePhotos() async throws {
         let fixture = try await LocalSQLiteFixture()
         try fixture.execute("""

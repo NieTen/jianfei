@@ -38,6 +38,16 @@ actor APIClient {
     func currentSession() -> SessionCredentials? { credentials }
     func requestContext() -> UUID { contextVersion }
 
+    /// 取得任务令牌前同时核对正文所属的服务与身份，避免切换发生在 actor 调度之前。
+    func requestContext(serverURL: String, session expected: SessionCredentials) throws -> UUID {
+        guard try ServerAddress.normalize(serverURL) == baseURL, let credentials,
+              credentials.userId == expected.userId, credentials.instanceId == expected.instanceId,
+              credentials.deviceId == expected.deviceId, credentials.generation == expected.generation else {
+            throw APIError(code: "SESSION_CHANGED", message: "账号或服务器已切换，请重新操作")
+        }
+        return contextVersion
+    }
+
     func setSession(_ value: SessionCredentials) throws {
         if let baseURL, let expected = defaults.string(forKey: "server_expected_instance:" + baseURL.absoluteString),
            expected != value.instanceId {
@@ -58,6 +68,13 @@ actor APIClient {
         refreshTask = nil
         credentials = nil
         if persistCredentials { KeychainStore.delete("active_session") }
+    }
+
+    /// 旧账号的删除回执不能清除在等待期间建立的新会话。
+    func clearSession(ifContext expected: UUID) -> Bool {
+        guard expected == contextVersion else { return false }
+        clearSession()
+        return true
     }
 
     private func endpoint(_ path: String, query: [String: String]) throws -> URL {

@@ -17,6 +17,6 @@ extension APIError {
         }
         if code == "USERNAME_EXISTS" { fields[AccountField.username.rawValue] = "用户名已存在，请更换用户名或关闭“创建新账号”后登录" }
         return APIError(code: code, message: object.text("message", fallback: "请求未完成，请检查连接"),
-                        retryable: object.flag("retryable"), fieldErrors: fields)
+                        retryable: object.flag("retryable"), fieldErrors: fields, httpStatus: status)
     }
 }

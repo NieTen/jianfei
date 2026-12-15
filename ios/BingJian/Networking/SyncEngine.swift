@@ -7,6 +7,22 @@ struct SyncReport: Sendable {
     var conflicts = 0
     var failed = 0
     var needsContinuation = false
+    var hasRetryableFailure = false
+}
+
+/// 只重试明确的临时失败；身份、权限和数据版本错误保留原数据等待处理。
+enum AutomaticSyncRetry {
+    static func delay(afterFailures count: Int) -> TimeInterval {
+        min(300, 5 * pow(2, Double(max(0, min(count - 1, 6)))))
+    }
+
+    static func permits(_ error: Error) -> Bool {
+        if let error = error as? APIError { return error.retryable }
+        guard let error = error as? URLError else { return false }
+        return [.timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
+                .dnsLookupFailed, .notConnectedToInternet, .resourceUnavailable,
+                .internationalRoamingOff, .callIsActive, .dataNotAllowed].contains(error.code)
+    }
 }
 
 /// 编排握手、命令、照片、记录推送和分页拉取；记录状态由 LocalDatabase 持久化。
@@ -37,7 +53,7 @@ actor SyncEngine {
             guard let handshake = capabilities.object else { throw APIError(code: "INVALID_RESPONSE", message: "服务握手失败") }
             let oldGeneration = try await store.metadata("generation")
             if let oldGeneration, oldGeneration != String(session.generation) {
-                throw APIError(code: "GENERATION_CHANGED", message: "服务器个人数据已重置，请在数据管理中确认清理本机旧副本后重新同步")
+                throw APIError(code: "GENERATION_CHANGED", message: "服务器个人数据已重置，请在“我的 → 备份与恢复”中确认清理本机旧副本后重新同步")
             }
             let knownInstance = try await store.metadata("instance_id")
             if let knownInstance, knownInstance != handshake.text("instance_id") {
@@ -89,7 +105,7 @@ actor SyncEngine {
                 if results.count != mutations.count {
                     throw APIError(code: "INVALID_RESPONSE", message: "服务器缺少部分同步回执", retryable: true)
                 }
-                if shouldStop { break }
+                if shouldStop { report.hasRetryableFailure = true; break }
             }
             do { report.downloaded += try await pullChanges(context: context) }
             catch let error as APIError where error.code == "CURSOR_EXPIRED" || error.code == "EPOCH_CHANGED" {

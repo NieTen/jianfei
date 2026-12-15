@@ -78,7 +78,7 @@ struct HealthDetailView: View {
                         Text("最近读取 \(date.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary)
                     }
                     Button("刷新健康数据") { model.perform { try await model.refreshHealth() } }.disabled(healthManager.refreshing || healthManager.accessIssue != nil)
-                    NavigationLink("权限与历史回填") { HealthSettingsView() }
+                    NavigationLink("苹果健康设置") { HealthSettingsView() }
                 }
                 PrivacyNote()
             }.padding(16)
@@ -89,37 +89,41 @@ struct HealthDetailView: View {
 struct HealthSettingsView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var health: HealthManager
-    @State private var startDate = Calendar.current.date(byAdding: .month, value: -12, to: Date()) ?? Date()
+    @State private var startDate = Calendar.current.date(byAdding: .day, value: -30, to: Date()) ?? Date()
     var body: some View {
         AppForm {
-            FormIntro(title: "连接身体的日常", subtitle: "管理健康数据权限，补充已有的历史记录。", symbol: "heart", color: Palette.peach)
             if let issue = health.accessIssue {
                 Section("健康数据暂不可用") {
                     Label("需要重新签名安装", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     Text(issue).font(.subheadline)
+                    Button("重新检查") { model.perform { try await model.authorizeHealth() } }
                 }
             }
-            Section("健康数据读取") {
-                Toggle("前台自动刷新", isOn: $model.healthEnabled)
-                    .disabled(health.accessIssue != nil)
-                    .onChange(of: model.healthEnabled) { _, value in UserDefaults.standard.set(value, forKey: "health_enabled") }
-                Button(health.accessIssue == nil ? "请求或补充健康读取权限" : "重新检查健康读取权限") { model.perform { try await model.authorizeHealth() } }
-                Text("系统可能无法区分未授权和没有数据。拒绝读取时仍可手动记录。权限请在 iPhone 的健康或系统设置中调整。")
-                    .font(.caption).foregroundStyle(.secondary)
+            Section {
+                // 打开开关即请求系统授权并立即读取；系统不会告知应用读取权限被拒绝，只能引导用户去系统设置核对。
+                Toggle("读取苹果健康数据", isOn: Binding(get: { model.healthEnabled }, set: { enabled in
+                    if enabled { model.perform { try await model.authorizeHealth() } }
+                    else { model.healthEnabled = false }
+                }))
+                .disabled(health.accessIssue != nil)
+                Button("立即读取") { model.perform { try await model.refreshHealth() } }
+                    .disabled(!model.healthEnabled || health.refreshing || health.accessIssue != nil)
+                if health.refreshing { ProgressView(value: health.progress) }
+                Text(health.status).font(.caption).foregroundStyle(.secondary)
+            } footer: {
+                Text("没有步数或运动数据？打开 iPhone“设置 → 健康 → 数据访问与设备 → 并肩”，开启所有类别。")
             }
-            Section("历史补取") {
-                DatePicker("开始日期", selection: $startDate, in: ...Date(), displayedComponents: .date)
-                Button("补齐所选范围的健康数据") {
+            Section {
+                DatePicker("从这天开始", selection: $startDate, in: ...Date(), displayedComponents: .date)
+                Button("补取历史数据") {
                     model.perform {
                         try await model.requireStore().setMetadata("health_disabled_after_delete", value: nil)
                         try await model.refreshHealth(from: startDate)
                     }
-                }.disabled(health.refreshing || health.accessIssue != nil)
-                if health.refreshing { ProgressView(value: health.progress) }
-                Text(health.status).font(.caption).foregroundStyle(.secondary)
-                Text("仅能读取健康 App 中实际存在且当前可访问的数据。大范围补取会分批保存，重启后可继续。")
-                    .font(.caption).foregroundStyle(.secondary)
+                }.disabled(!model.healthEnabled || health.refreshing || health.accessIssue != nil)
+            } header: { Text("历史数据") } footer: {
+                Text("默认只读取开启当天起的数据，需要更早的记录时在这里补取。")
             }
-        }.navigationTitle("健康权限与历史")
+        }.navigationTitle("苹果健康")
     }
 }

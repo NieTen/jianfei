@@ -8,12 +8,14 @@ final class AppearanceTests: XCTestCase {
     @MainActor
     func testCloudLoginAndBasicRecordingPagesRenderWithoutExternalServices() async throws {
         let defaults = UserDefaults.standard
-        let keys = ["local_namespace", "server_url", "sync_enabled", "health_enabled", AppModel.weightUnitPreferenceKey]
+        let keys = ["local_namespace", "server_url", "sync_enabled", "health_enabled", AppModel.weightUnitPreferenceKey,
+                    AppModel.healthPromptMutedKey]
         let previous = keys.map { defaults.object(forKey: $0) }
         defaults.set("cloud-appearance-" + UUID().uuidString.lowercased(), forKey: "local_namespace")
         defaults.set("https://offline-fixture.invalid", forKey: "server_url")
         defaults.set(false, forKey: "sync_enabled")
         defaults.set(false, forKey: "health_enabled")
+        defaults.set(true, forKey: AppModel.healthPromptMutedKey)
         defer { for (key, value) in zip(keys, previous) { defaults.set(value, forKey: key) } }
         let cloud = try XCTUnwrap(URL(string: "https://cloud-fixture.invalid"))
         let model = AppModel(cloudServerURL: cloud)
@@ -80,10 +82,14 @@ final class AppearanceTests: XCTestCase {
     func testMainPagesInLightDarkAndLargeType() async throws {
         let previousNamespace = UserDefaults.standard.string(forKey: "local_namespace")
         let previousWeightUnit = UserDefaults.standard.string(forKey: AppModel.weightUnitPreferenceKey)
+        let previousPromptMuted = UserDefaults.standard.object(forKey: AppModel.healthPromptMutedKey)
         UserDefaults.standard.set(UUID().uuidString.lowercased(), forKey: "local_namespace")
+        // 截图只核对页面本身，不让健康授权提醒遮挡。
+        UserDefaults.standard.set(true, forKey: AppModel.healthPromptMutedKey)
         defer {
             UserDefaults.standard.set(previousNamespace, forKey: "local_namespace")
             UserDefaults.standard.set(previousWeightUnit, forKey: AppModel.weightUnitPreferenceKey)
+            UserDefaults.standard.set(previousPromptMuted, forKey: AppModel.healthPromptMutedKey)
         }
         let model = AppModel()
         model.setupCompleted = true

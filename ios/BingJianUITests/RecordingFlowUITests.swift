@@ -7,7 +7,7 @@ final class RecordingFlowUITests: XCTestCase {
         let app = XCUIApplication()
         // 独立本地身份，不连接真实后台、不触碰使用者的记录。
         app.launchArguments = ["-local_namespace", "ui-" + UUID().uuidString.lowercased(),
-                               "-setup_completed", "NO", "-sync_enabled", "NO", "-health_enabled", "NO", "-server_url", "",
+                               "-setup_completed", "NO", "-sync_enabled", "NO", "-health_enabled", "NO", "-health_prompt_muted", "YES", "-server_url", "",
                                "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
         app.launch()
         XCTAssertTrue(app.textFields["年龄"].waitForExistence(timeout: 30))
@@ -136,22 +136,46 @@ final class RecordingFlowUITests: XCTestCase {
         XCTAssertTrue(app.buttons["trends.weightHistory"].waitForExistence(timeout: 10))
         assertOnlyCustomMenu(app)
 
-        // 测试构建显式不配置云地址：真实入口应说明状态，不能悄悄连接局域网或展示失效登录表单。
         app.buttons["tab.settings"].tap()
-        let cloudAccount = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "云端账号与 SVIP")).firstMatch
-        for _ in 0..<8 {
-            if cloudAccount.exists && cloudAccount.isHittable { break }
-            app.scrollViews.firstMatch.swipeDown()
+        // 菜单名称与目标页标题一致，便于直接找到功能。
+        let routes = [("profile", "个人信息"), ("body", "身体档案"), ("preferences", "单位与餐次"),
+                      ("favorites", "常用食物"), ("reminders", "提醒与通知"), ("health", "苹果健康"),
+                      ("privacy", "账号与隐私"), ("data", "备份与恢复")]
+        XCTAssertFalse(app.buttons["同步状态与冲突"].exists)
+        XCTAssertFalse(app.buttons["云端账号与 SVIP"].exists)
+        let card = app.buttons["settings.profile"]
+        XCTAssertTrue((card.value as? String)?.contains("SVIP 未开通") == true)
+        let settingsScreen = XCTAttachment(screenshot: app.screenshot())
+        settingsScreen.name = "我的-未开通身份与分组入口"
+        settingsScreen.lifetime = .keepAlways
+        add(settingsScreen)
+        for (id, title) in routes {
+            let item = app.buttons["settings." + id]
+            XCTAssertTrue(item.waitForExistence(timeout: 10), title)
+            item.tap()
+            let bar = app.navigationBars[title]
+            XCTAssertTrue(bar.waitForExistence(timeout: 10), title)
+            if id == "profile" {
+                let nickname = app.textFields["personal.nickname"]
+                XCTAssertTrue(nickname.waitForExistence(timeout: 10))
+                nickname.tap()
+                nickname.typeText("Maple")
+                app.buttons["keyboard.dismiss"].tap()
+                app.buttons["personal.sex"].tap()
+                app.buttons["女"].tap()
+                bar.buttons["保存"].tap()
+                XCTAssertTrue(card.waitForExistence(timeout: 10))
+                XCTAssertTrue((card.value as? String)?.contains("Maple") == true, "保存的昵称应该直接显示在身份卡片")
+                XCTAssertTrue((card.value as? String)?.contains("女") == true, "卡片应显示主动填写的个人性别")
+                continue
+            }
+            if id == "preferences" { XCTAssertTrue(app.buttons["餐次与统计习惯"].exists) }
+            bar.buttons.element(boundBy: 0).tap()
         }
-        XCTAssertTrue(cloudAccount.isHittable)
-        cloudAccount.tap()
-        XCTAssertTrue(app.navigationBars["云端账号"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts["官方云服务尚未启用"].waitForExistence(timeout: 10))
-        XCTAssertFalse(app.textFields["cloud.email"].exists)
-        let cloudScreenshot = XCTAttachment(screenshot: app.screenshot())
-        cloudScreenshot.name = "云账号入口未配置时关闭在线功能"
-        cloudScreenshot.lifetime = .keepAlways
-        add(cloudScreenshot)
+        XCTAssertFalse(app.buttons["settings.logout"].exists)
+        app.buttons["settings.login"].tap()
+        XCTAssertTrue(app.navigationBars["登录与注册"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.textFields["cloud.email"].exists, "此测试构建未配置官方云服务")
         assertOnlyCustomMenu(app)
     }
 

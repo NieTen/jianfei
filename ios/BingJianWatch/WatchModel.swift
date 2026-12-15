@@ -61,8 +61,8 @@ final class WatchModel: NSObject, ObservableObject {
 
     private func acknowledge(_ id: String) {
         entries.removeAll { $0.id == id }
-        do { try persist(); message = "已交给手机保存" }
-        catch { message = "本地回执保存失败，下次会安全重试" }
+        // 自动回执只整理本机副本，不用传输状态覆盖用户刚保存记录的反馈。
+        try? persist()
     }
 
     func flush() {
@@ -75,7 +75,6 @@ final class WatchModel: NSObject, ObservableObject {
                 WCSession.default.sendMessage(payload, replyHandler: { response in
                     Task { @MainActor in
                         if response["saved"] as? Bool == true { self.acknowledge(entry.id) }
-                        else { self.message = response["error"] as? String ?? "等待手机确认" }
                     }
                 }, errorHandler: { _ in WCSession.default.transferUserInfo(payload) })
             } else {
@@ -137,7 +136,6 @@ extension WatchModel: WCSessionDelegate {
     nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
         Task { @MainActor in
             if let id = userInfo["ack"] as? String { self.acknowledge(id) }
-            if let error = userInfo["record_error"] as? String { self.message = error }
         }
     }
 }

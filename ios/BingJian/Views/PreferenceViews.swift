@@ -1,5 +1,91 @@
 import SwiftUI
 
+struct UsagePreferencesView: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        AppList {
+            Section {
+                Picker("体重单位", selection: Binding(get: { model.weightUnit }, set: { model.setWeightUnit($0) })) {
+                    ForEach(WeightUnit.allCases) { Text($0.title).tag($0) }
+                }
+                NavigationLink("餐次与统计习惯") { RecordingPreferencesView() }
+            }
+            // 常用食物、提醒与通知、AI 设置已移到“我的”首页直达，这里只保留单位与餐次。
+        }
+        .navigationTitle("单位与餐次")
+    }
+}
+
+private struct RecordingPreferencesView: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var meals: [String] = []
+    @State private var energyUnit = "kcal"
+    @State private var timezone = TimeZone.current.identifier
+    @State private var startMinutes = 0
+    @State private var loadedContext: UUID?
+    @State private var saving = false
+    @State private var message: String?
+
+    var body: some View {
+        AppForm {
+            Section {
+                ForEach(MealTypes.all, id: \.self) { meal in
+                    Toggle(MealTypes.name(meal), isOn: Binding(get: { meals.contains(meal) }, set: { selected in
+                        meals.removeAll { $0 == meal }
+                        if selected { meals.append(meal) }
+                    }))
+                }
+            } header: { Text("常规餐次") } footer: { Text("餐次调整从下一个统计日生效。") }
+            Section {
+                Picker("能量单位", selection: $energyUnit) { Text("千卡").tag("kcal"); Text("千焦").tag("kJ") }
+                Picker("统计时区", selection: $timezone) {
+                    ForEach(TimeZone.knownTimeZoneIdentifiers, id: \.self) { Text($0).tag($0) }
+                }
+                Picker("一天开始时间", selection: $startMinutes) {
+                    ForEach(0..<24, id: \.self) { hour in Text(String(format: "%02d:00", hour)).tag(hour * 60) }
+                }
+            }
+        }
+        .navigationTitle("餐次与统计习惯")
+        .onAppear {
+            guard loadedContext == nil else { return }
+            loadedContext = model.localDataContext
+            let profile = model.editableProfile
+            meals = profile.routineMeals
+            timezone = profile.timezone
+            startMinutes = profile.dayStartMinutes
+            energyUnit = profile.energyUnit
+        }
+        .onChange(of: model.localDataContext) { _, _ in dismiss() }
+        .toolbar {
+            Button("保存") {
+                guard loadedContext == model.localDataContext, !saving else { return }
+                saving = true
+                Task {
+                    defer { saving = false }
+                    guard loadedContext == model.localDataContext else { return }
+                    var profile = model.editableProfile
+                    profile.routineMeals = MealTypes.all.filter { meals.contains($0) }
+                    profile.timezone = timezone
+                    profile.dayStartMinutes = startMinutes
+                    profile.energyUnit = energyUnit
+                    do {
+                        try await model.saveProfile(profile)
+                        if loadedContext == model.localDataContext { dismiss() }
+                    } catch {
+                        if loadedContext == model.localDataContext { message = error.localizedDescription }
+                    }
+                }
+            }.disabled(saving || meals.isEmpty)
+        }
+        .alert("偏好未保存", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
+            Button("知道了", role: .cancel) {}
+        } message: { Text(message ?? "") }
+    }
+}
+
 struct AISettingsView: View {
     @EnvironmentObject private var model: AppModel
     @State private var name = ""
@@ -72,7 +158,6 @@ struct AISettingsView: View {
                     Text(model.aiAccessMessage)
                     Text("手动记录和已保存的饮食明细仍可使用。")
                         .font(.caption).foregroundStyle(.secondary)
-                    NavigationLink("查看云端账号状态") { CloudAccountView() }
                 }
             }
         }.navigationTitle("AI 与估算偏好")
@@ -130,8 +215,9 @@ struct ReminderSettingsView: View {
                         UserDefaults.standard.set(remote, forKey: "remote_push_enabled")
                     }
                 }.disabled(model.session == nil)
-                Text(model.capabilities.flag("push_available") ? "后台已配置 Apple 推送服务" : "后台尚未配置 APNs，伙伴消息仍可在同步后查看")
-                    .font(.caption).foregroundStyle(.secondary)
+                if !model.capabilities.flag("push_available") {
+                    Text("当前未提供推送通知，仍可在伙伴页面查看新动态。").font(.caption).foregroundStyle(.secondary)
+                }
                 Text("通知默认只提示新动态，不包含体重、食物或健康明细。").font(.caption).foregroundStyle(.secondary)
             }
         }.navigationTitle("提醒与通知")

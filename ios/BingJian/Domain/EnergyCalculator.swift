@@ -10,6 +10,10 @@ struct DailySummary: Sendable {
     var active: Double?
     var weight: Double?
     var steps: Double?
+    /// 当天运动记录：次数、时长与已知能量，用于首页展示，并在缺少健康活动能量时参与估算。
+    var workoutCount = 0
+    var workoutMinutes: Double?
+    var workoutKcal: Double?
     var method = "数据不足"
     var complete = false
     var completenessScore = 0
@@ -70,37 +74,74 @@ enum EnergyCalculator {
         return 10 * weight + 6.25 * height - 5 * Double(age) + (profile.sexForFormula == "male" ? 5 : -161)
     }
 
+    /// 步行、跑步、徒步的消耗已体现在步数里，与步数估算取较大值，避免重复叠加。
+    static let stepBasedWorkouts: Set<String> = ["步行", "跑步", "徒步"]
+
+    /// 未填写步长时按身高的 0.414 倍估算。
+    static func strideLength(profile: BodyProfile) -> Double? {
+        profile.stepLengthM ?? profile.heightCm.map { $0 * 0.414 / 100 }
+    }
+
     static func summary(records: [AppRecord], day: String, now: Date = Date()) -> DailySummary {
         let profile = latestProfile(records, day: day)
         let valid = records.filter { $0.deletedAt == nil && $0.businessDate == day }
         let weight = weight(records, day: day)
         let health = valid.filter { $0.kind == "health_day" }.sorted { $0.updatedAt > $1.updatedAt }.first?.decode(HealthDay.self)
         let status = valid.filter { $0.kind == "daily_status" }.sorted { $0.updatedAt > $1.updatedAt }.first?.decode(DailyStatus.self)
+        let workouts = valid.filter { $0.kind == "workout" }.compactMap { $0.decode(WorkoutEntry.self) }.filter { !$0.sourceDeleted }
         var result = DailySummary(day: day)
         result.weight = weight
         result.steps = health?.steps
+        result.workoutCount = workouts.count
+        result.workoutMinutes = workouts.isEmpty ? health?.workoutMinutes : workouts.reduce(0) { $0 + $1.durationMinutes }
+        let knownWorkoutEnergy = workouts.compactMap(\.energyKcal)
+        result.workoutKcal = knownWorkoutEnergy.isEmpty ? nil : knownWorkoutEnergy.reduce(0, +)
         guard let window = TimeFormat.window(day, timezone: profile.timezone, startMinutes: profile.dayStartMinutes) else { return result }
         let elapsed = max(0, min(now, window.end).timeIntervalSince(window.start))
         let basal = bmr(profile: profile, weight: weight, day: day)
         result.isFinished = now >= window.end
+        var restingSource: String?
         if let resting = health?.restingKcal, let coverage = health?.restingCoverage, coverage >= 0.95 {
             result.resting = resting
-            result.method = "健康数据"
+            restingSource = "健康静息能量"
         } else if let basal {
             result.resting = basal * elapsed / 86400
-            result.method = "基础代谢估算 + 已记录活动"
+            restingSource = "基础代谢估算"
         }
-        result.active = health?.activeKcal
-        if result.active == nil, let steps = health?.steps, let weight, let length = profile.stepLengthM {
-            result.active = 0.5 * weight * steps * length / 1000
-            result.method = "步行回退估算，可能遗漏其他活动"
+        // 活动消耗优先用健康活动能量；它通常已包含运动，只在运动记录更大时取运动记录，不相加。
+        var activeSource: String?
+        if let active = health?.activeKcal {
+            result.active = max(active, result.workoutKcal ?? 0)
+            activeSource = "健康活动能量"
+        } else {
+            var stepEstimate: Double?
+            if let steps = health?.steps, let weight, let stride = strideLength(profile: profile) {
+                stepEstimate = 0.5 * weight * steps * stride / 1000
+            }
+            let stepWorkoutEnergy = workouts.filter { stepBasedWorkouts.contains($0.activityType) }.compactMap(\.energyKcal)
+            let otherWorkoutEnergy = workouts.filter { !stepBasedWorkouts.contains($0.activityType) }.compactMap(\.energyKcal)
+            if stepEstimate != nil || !stepWorkoutEnergy.isEmpty || !otherWorkoutEnergy.isEmpty {
+                result.active = max(stepEstimate ?? 0, stepWorkoutEnergy.reduce(0, +)) + otherWorkoutEnergy.reduce(0, +)
+                activeSource = stepEstimate == nil ? "运动记录" : workouts.isEmpty ? "步数估算" : "步数与运动估算"
+            }
         }
-        if let resting = result.resting, let active = result.active { result.expenditure = resting + active }
-        else if let basal {
+        if let resting = result.resting, let active = result.active, let restingSource, let activeSource {
+            result.expenditure = resting + active
+            result.method = "\(restingSource) + \(activeSource)"
+        } else if let basal {
             result.expenditure = basal * elapsed / 86400 * profile.activityFactor
-            result.method = "按身体参数和活动水平估算至当前时间"
+            result.method = "按身体参数和活动水平估算"
         }
-        if let basal { result.forecast = basal * window.duration / 86400 * profile.activityFactor }
+        // 全天预测：有实测活动时以“已消耗 + 剩余时段按活动水平估算”滚动更新，运动多的日子不会被低估。
+        if let basal {
+            let fullDay = basal * window.duration / 86400 * profile.activityFactor
+            if result.active != nil, let expenditure = result.expenditure {
+                let remaining = max(0, window.end.timeIntervalSince(max(now, window.start)))
+                result.forecast = expenditure + basal * min(remaining, window.duration) / 86400 * profile.activityFactor
+            } else {
+                result.forecast = fullDay
+            }
+        }
         let meals = valid.filter { $0.kind == "meal" }.compactMap { $0.decode(MealEntry.self) }
         var confirmed = Set<String>()
         var pending = false

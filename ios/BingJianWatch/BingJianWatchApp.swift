@@ -37,14 +37,10 @@ struct WatchDashboard: View {
                         Label("记饮食", systemImage: "fork.knife")
                     }
                     Text(model.summary["status"] ?? "打开手机查看完整记录").font(.caption2).foregroundStyle(.secondary)
-                    if !model.entries.isEmpty {
-                        Text("\(model.entries.count) 条等待手机确认").font(.caption)
-                        Button("重试传输") { model.flush() }
-                        if model.entries.contains(where: { $0.ownerId.isEmpty }), !model.ownerId.isEmpty {
-                            Button("将未绑定记录关联到当前手机") {
-                                do { try model.associateUnbound() }
-                                catch { model.message = error.localizedDescription }
-                            }
+                    if model.entries.contains(where: { $0.ownerId.isEmpty }), !model.ownerId.isEmpty {
+                        Button("将未绑定记录关联到当前手机") {
+                            do { try model.associateUnbound() }
+                            catch { model.message = error.localizedDescription }
                         }
                     }
                     Button("读取手表步数") { Task { await model.authorizeHealth() } }.font(.caption)
@@ -74,7 +70,7 @@ struct WatchQuickEntry: View {
                     dismiss()
                 } catch { model.message = error.localizedDescription }
             }
-            Text("离线时先保存到手表，手机确认后移出待传队列。").font(.caption2).foregroundStyle(.secondary)
+            Text("记录先保存在手表，也可在配对手机中查看。").font(.caption2).foregroundStyle(.secondary)
         }.navigationTitle(kind == "weight" ? "记体重" : "记饮食")
             .onAppear { inputUnit = model.weightUnit }
             .onChange(of: model.weightUnit) { _, newUnit in

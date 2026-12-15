@@ -50,6 +50,39 @@ private final class APISessionFixture {
 }
 
 final class APIClientSessionTests: XCTestCase {
+    func testContextCaptureChecksPayloadOwnerAndAddressBeforeAnyRequest() async throws {
+        let originalURL = "http://127.0.0.1:1"
+        let fixture = try APISessionFixture(address: originalURL)
+        let client = fixture.client
+        let original = credentials(user: "a", access: "fixture-a", refresh: "fixture-a")
+        try await client.setSession(original)
+        _ = try await client.requestContext(serverURL: originalURL, session: original)
+        try await client.configure("http://127.0.0.1:2")
+        try await client.setSession(original)
+        do { _ = try await client.requestContext(serverURL: originalURL, session: original); XCTFail("同一身份也不能向错误服务提交旧正文") }
+        catch { XCTAssertEqual((error as? APIError)?.code, "SESSION_CHANGED") }
+        try await client.setSession(credentials(user: "b", access: "fixture-b", refresh: "fixture-b"))
+        do { _ = try await client.requestContext(serverURL: "http://127.0.0.1:2", session: original); XCTFail("捕获上下文前就已切号时也必须拒绝") }
+        catch { XCTAssertEqual((error as? APIError)?.code, "SESSION_CHANGED") }
+    }
+
+    func testOldDeletionCompletionCannotClearANewSession() async throws {
+        let fixture = try APISessionFixture(address: "http://127.0.0.1:1")
+        let client = fixture.client
+        try await client.setSession(credentials(user: "a", access: "fixture-a", refresh: "fixture-a"))
+        let original = await client.requestContext()
+        try await client.setSession(credentials(user: "b", access: "fixture-b", refresh: "fixture-b"))
+        let discarded = await client.clearSession(ifContext: original)
+        XCTAssertFalse(discarded)
+        let retained = await client.currentSession()
+        XCTAssertEqual(retained?.userId, "b")
+        let current = await client.requestContext()
+        let cleared = await client.clearSession(ifContext: current)
+        XCTAssertTrue(cleared)
+        let loggedOut = await client.currentSession()
+        XCTAssertNil(loggedOut)
+    }
+
     func testDefaultHTTPServerStillServesExistingStaticResponses() async throws {
         let server = try LocalHTTPTestServer()
         defer { server.stop() }

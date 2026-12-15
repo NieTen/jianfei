@@ -70,6 +70,33 @@ class CloudTests(unittest.TestCase):
     def grant(self, user=None):
         return self.service.entitlements.grant((user or self.user)["user_id"], (utc_now() + timedelta(days=2)).isoformat())
 
+    def test_upgrade_keeps_existing_svip_identity_and_revocation(self):
+        other = self.register("former-member@example.invalid")
+        current, former = self.grant(), self.grant(other)
+        self.assertEqual(current["entitlement_key"], "svip")
+        self.service.entitlements.revoke(former["id"], "测试撤销")
+        db = self.service.db
+        # 重现上一版本的两条会员记录，然后走正常启动迁移。
+        with db.transaction() as repo:
+            for grant in (current, former):
+                repo.update("entitlement_grants", {"entitlement_key": "ai_food_recognition"}, {"id": grant["id"]})
+            repo.delete("schema_version", {"version": 5})
+        db.initialize()
+        with db.read() as repo:
+            migrated = repo.one("entitlement_grants", {"id": current["id"]})
+            revoked = repo.one("entitlement_grants", {"id": former["id"]})
+            self.assertEqual(migrated["entitlement_key"], "svip")
+            self.assertEqual(migrated["valid_until"], current["valid_until"])
+            self.assertEqual(migrated["source_ref"], current["source_ref"])
+            self.assertEqual(revoked["entitlement_key"], "svip")
+            self.assertIsNotNone(revoked["revoked_at"])
+        # 没有配置模型和授权照片处理，已开通账号依然具有会员身份。
+        active = self.client.get("/api/v1/me/entitlements", headers=self.headers()).json()
+        inactive = self.client.get("/api/v1/me/entitlements", headers=self.headers(other)).json()
+        self.assertEqual(active["tier"], "svip")
+        self.assertEqual(inactive["tier"], "basic")
+        self.assertFalse(inactive["ai_food_recognition"])
+
     def configure(self):
         with patch.dict(os.environ, {"AI_ALLOWED_HOSTS": "provider.invalid"}):
             return self.service.providers.configure_cloud("https://provider.invalid/v1", ["vision-a", "vision-b"],

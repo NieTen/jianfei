@@ -155,15 +155,19 @@ struct ConnectionSetupView: View {
                         HStack(spacing: 12) {
                             SymbolBadge(symbol: "person.crop.circle")
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("云端账号").font(.headline).foregroundStyle(Palette.ink)
+                                Text("个人账号").font(.headline).foregroundStyle(Palette.ink)
                                 Text("跨设备保留自己的记录").font(.caption).foregroundStyle(Palette.secondary)
                             }
                         }
                         if model.cloudServerConfigured {
-                            NavigationLink(model.isCloudMode && model.cloudServerSelected && model.session != nil ? "查看云端账号" : "登录或注册云端账号") {
-                                CloudAccountView()
-                            }.frame(minHeight: 44, alignment: .leading)
-                            HintLabel(text: "基础记录与同步可继续使用，AI 识图由云端账号的 SVIP 权益控制。")
+                            if model.isCloudMode && model.cloudServerSelected && model.session != nil {
+                                NavigationLink("账号与隐私") { SecurityPrivacyView() }
+                                    .frame(minHeight: 44, alignment: .leading)
+                            } else {
+                                NavigationLink("登录与注册") { CloudAccountView() }
+                                    .frame(minHeight: 44, alignment: .leading)
+                            }
+                            HintLabel(text: "登录后可在“账号与隐私”中决定是否上传个人记录，手动记录始终可用。")
                         } else {
                             Text("当前版本尚未启用官方云服务，可以先离线记录或连接已有的私有服务器。")
                                 .font(.subheadline).foregroundStyle(.secondary)
@@ -194,7 +198,7 @@ struct ConnectionSetupView: View {
                             }
                         }.buttonStyle(SoftActionStyle()).disabled(checking || model.serverURL.isEmpty)
                         if checking { ProgressView() }
-                        NavigationLink("登录或创建后台账号") { ConnectionSettingsView() }.frame(minHeight: 44, alignment: .leading)
+                        NavigationLink("私有服务器登录") { ConnectionSettingsView() }.frame(minHeight: 44, alignment: .leading)
                         NavigationLink("使用部署者的配对信息") { ServerPairingView() }.frame(minHeight: 44, alignment: .leading)
                         HintLabel(text: "支持 HTTP 和 HTTPS，保存后自动复用。HTTP 明文传输，建议仅在可信局域网使用。")
                     }

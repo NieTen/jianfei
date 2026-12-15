@@ -11,24 +11,29 @@ final class CloudAccessTests: XCTestCase {
     }
 
     func testOfficialServerAllowsOnlyTheSpecifiedLocalHTTPRoot() {
-        for address in ["http://192.168.50.229:8000", " HTTP://192.168.50.229:8000/api/v1/ "] {
+        for address in ["http://192.168.50.146:8000", " HTTP://192.168.50.146:8000/api/v1/ "] {
             XCTAssertEqual(CloudDeployment.validatedURL(address), CloudDeployment.localHTTPServerURL)
         }
         for address in [
-            "http://192.168.50.229", "http://192.168.50.229:8001",
-            "http://192.168.50.228:8000", "http://192.168.50.229.evil.test:8000",
-            "http://192.168.50.229:8000/other", "http://127.0.0.1:8000", "http://10.0.0.1:8000",
-            "http://user:password@192.168.50.229:8000", "http://192.168.50.229:8000?api_key=value",
-            "http://192.168.50.229:8000#fragment", ""
+            "http://192.168.50.146", "http://192.168.50.146:8001",
+            "http://192.168.50.229:8000", "http://192.168.50.145:8000", "http://192.168.50.146.evil.test:8000",
+            "http://192.168.50.146:8000/other", "http://127.0.0.1:8000", "http://10.0.0.1:8000",
+            "http://user:password@192.168.50.146:8000", "http://192.168.50.146:8000?api_key=value",
+            "http://192.168.50.146:8000#fragment", ""
         ] {
             XCTAssertNil(CloudDeployment.validatedURL(address), "不应接受未明确允许的云地址：\(address)")
         }
     }
 
     func testEntitlementLeaseUsesServerRemainingTimeAndFailsClosed() {
-        let active: JSONObject = ["ai_food_recognition": .bool(true),
+        let active: JSONObject = ["tier": .string("svip"), "ai_food_recognition": .bool(true),
             "server_time": .string("2026-11-13T00:00:00+00:00"), "valid_until": .string("2026-11-14T00:00:00+00:00")]
         XCTAssertEqual(CloudEntitlementLease.duration(active), 300)
+        var inconsistent = active
+        inconsistent["tier"] = .string("basic")
+        XCTAssertEqual(CloudEntitlementLease.duration(inconsistent), 0, "普通账号即使收到错误的识图标记也不能开放 AI")
+        inconsistent["tier"] = nil
+        XCTAssertEqual(CloudEntitlementLease.duration(inconsistent), 0)
         var short = active
         short["valid_until"] = .string("2026-11-13T00:00:10+00:00")
         XCTAssertEqual(CloudEntitlementLease.duration(short), 10)
@@ -40,6 +45,36 @@ final class CloudAccessTests: XCTestCase {
         short["ai_food_recognition"] = .bool(false)
         XCTAssertEqual(CloudEntitlementLease.duration(short), 0)
         XCTAssertEqual(CloudEntitlementLease.duration([:]), 0)
+    }
+
+    func testMembershipIdentityUsesTierAndExpirationInsteadOfAIPermission() {
+        var member: JSONObject = ["tier": .string("svip"), "ai_food_recognition": .bool(false),
+            "server_time": .string("2026-11-21T00:00:00Z"), "valid_until": .string("2026-11-22T00:00:00Z")]
+        XCTAssertEqual(MembershipIdentityLease.duration(member), 300)
+        member["tier"] = .string("private"); member["ai_food_recognition"] = .bool(true)
+        XCTAssertEqual(MembershipIdentityLease.duration(member), 0, "私有 AI 可用不等于 SVIP")
+        member["tier"] = .string("svip"); member["valid_until"] = .string("2026-11-20T00:00:00Z")
+        XCTAssertEqual(MembershipIdentityLease.duration(member), 0)
+        member["valid_until"] = .null
+        XCTAssertEqual(MembershipIdentityLease.duration(member), 0)
+        XCTAssertEqual(MembershipIdentityLease.duration([:]), 0)
+    }
+
+    func testMembershipGraceAcceptsOnlyTemporaryErrors() {
+        for status in [408, 429, 500, 502, 503, 504] {
+            let error = APIError.response(status: status, object: ["code": .string("TEMPORARY")])
+            XCTAssertEqual(error.httpStatus, status)
+            XCTAssertTrue(MembershipIdentityLease.isTemporaryFailure(error))
+        }
+        for status in [400, 401, 403, 404, 409, 422] {
+            XCTAssertFalse(MembershipIdentityLease.isTemporaryFailure(
+                APIError.response(status: status, object: ["retryable": .bool(true)])))
+        }
+        XCTAssertTrue(MembershipIdentityLease.isTemporaryFailure(URLError(.timedOut)))
+        XCTAssertFalse(MembershipIdentityLease.isTemporaryFailure(URLError(.serverCertificateUntrusted)))
+        XCTAssertFalse(MembershipIdentityLease.isTemporaryFailure(CancellationError()))
+        XCTAssertFalse(MembershipIdentityLease.isTemporaryFailure(
+            APIError(code: "DEVICE_REVOKED", message: "已撤销", retryable: true, httpStatus: 503)))
     }
 
     func testOfflineConsentRevocationSurvivesRestartAndOverridesOldServerConsent() throws {

@@ -21,7 +21,7 @@ struct DataMigrationView: View {
             FormIntro(title: "把自己的旧记录迁入当前空间", subtitle: "先核对来源和目标，保留源副本，再确认导入。", symbol: "arrow.triangle.2.circlepath", color: Palette.teal)
             Section("1 · 确认目标") {
                 LabeledContent("当前目标", value: model.cloudAccount.text("email", fallback: model.session?.displayName ?? "当前离线空间"))
-                Text("需要迁入云账号时，请先返回账号页登录目标账号。迁移不自动开启同步，也不会转移旧账号权限、密钥或伙伴授权。")
+                Text("要将记录迁入另一个账号，请先从“我的”登录目标账号。迁移后可以自行选择是否上传。原账号的密钥和伙伴授权仍属于原账号。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("2 · 选择来源并保留加密副本") {
@@ -186,7 +186,7 @@ struct DataMigrationView: View {
             await model.reload()
             try model.checkLocalContext(captured)
             clearPreview()
-            message = "迁移完成并核对 \(verified.1) 个记录标识，本次写入 \(count) 条。源副本保留；请抽查体重、餐次与照片后按个人同步开关同步。"
+            message = "迁移完成并核对 \(verified.1) 条记录，本次写入 \(count) 条。源副本保留，请抽查体重、餐次与照片。"
         }
     }
 

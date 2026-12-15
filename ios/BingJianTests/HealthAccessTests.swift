@@ -59,4 +59,15 @@ final class HealthAccessTests: XCTestCase {
         }
         XCTAssertTrue(status == .shouldRequest || status == .unnecessary)
     }
+
+    /// 当天没有体脂、静息心率等样本时，统计查询返回 errorNoData，应按缺测处理而不是中断整次读取。
+    func testNoDataIsTreatedAsMissingInsteadOfFailure() {
+        let noData = NSError(domain: HKErrorDomain, code: HKError.errorNoData.rawValue,
+                             userInfo: [NSLocalizedDescriptionKey: "No data available for the specified predicate."])
+        XCTAssertTrue(HealthAccessError.isNoData(noData))
+        let denied = NSError(domain: HKErrorDomain, code: HKError.errorAuthorizationDenied.rawValue)
+        XCTAssertFalse(HealthAccessError.isNoData(denied))
+        let other = NSError(domain: "其他服务", code: HKError.errorNoData.rawValue)
+        XCTAssertFalse(HealthAccessError.isNoData(other))
+    }
 }

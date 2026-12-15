@@ -6,6 +6,62 @@ struct ShareFile: Identifiable {
     var url: URL
 }
 
+/// 只展示需要用户选择的业务版本，每次仅保留一页；不暴露后台任务或诊断信息。
+struct RecordVersionsView: View {
+    @EnvironmentObject private var model: AppModel
+    @State private var page = LocalPage<LocalConflictSummary>()
+    @State private var loading = false
+    @State private var requestID = UUID()
+    @State private var loadedContext: UUID?
+    @State private var message: String?
+
+    var body: some View {
+        AppList {
+            FormIntro(title: "选择要保留的记录", subtitle: "同一条记录出现了不同修改。确认前，两份内容都会保留。", symbol: "doc.on.doc", color: Palette.teal)
+            if let message { Text(message).foregroundStyle(.secondary) }
+            Section {
+                if page.items.isEmpty, !loading { Text("目前没有需要选择的记录").foregroundStyle(.secondary) }
+                ForEach(page.items) { item in
+                    NavigationLink { ConflictDetailView(conflictId: item.id) } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(recordName(item.kind))
+                            Text(item.businessDate).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.disabled(loadedContext != model.localDataContext)
+                }
+                LocalPageControls(previous: page.previousCursor != nil, next: page.nextCursor != nil, loading: loading,
+                    onPrevious: { Task { await load(before: page.previousCursor) } },
+                    onNext: { Task { await load(after: page.nextCursor) } })
+            }
+        }
+        .navigationTitle("记录版本")
+        .task(id: model.localDataContext) { page = LocalPage(); loadedContext = nil; await load() }
+        .refreshable { await load() }
+        .onDisappear { requestID = UUID() }
+    }
+
+    private func recordName(_ kind: String) -> String {
+        ["weight": "体重记录", "meal": "饮食记录", "profile": "身体资料", "goal": "个人目标",
+         "favorite": "常用食物", "activity": "活动记录", "steps": "步数记录", "health": "健康记录"][kind] ?? "日常记录"
+    }
+
+    private func load(after: LocalPageCursor? = nil, before: LocalPageCursor? = nil) async {
+        let token = UUID(), context = model.localDataContext
+        requestID = token; loading = true
+        defer { if requestID == token { loading = false } }
+        do {
+            let store = try model.requireStore()
+            let result = try await store.conflictsPage(after: after, before: before)
+            try Task.checkCancellation()
+            guard requestID == token, context == model.localDataContext else { return }
+            page = result; loadedContext = context; message = nil
+        } catch is CancellationError {
+        } catch {
+            if requestID == token, context == model.localDataContext { message = error.localizedDescription }
+        }
+    }
+}
+
 struct DataManagementView: View {
     @EnvironmentObject private var model: AppModel
     @State private var password = ""
@@ -51,6 +107,9 @@ struct DataManagementView: View {
                 Text("保存或启动后自动检查，每 6 小时最多生成一版，保留最近 7 版。独立目录中的包已加密并经过解密校验。手机丢失或密钥不可读时，需另行保管的密码导出包或云端副本。")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("立即创建本机版本") { Task { await createBackup() } }.disabled(busy)
+                if model.hasRecordVersionConflicts {
+                    NavigationLink("记录版本") { RecordVersionsView() }
+                }
                 if let backupError, !backupError.isEmpty { Text("最近备份未完成：" + backupError).foregroundStyle(.red) }
                 ForEach(backupEntries) { entry in
                     Button { Task { await prepareBackup(entry) } } label: {
@@ -78,6 +137,9 @@ struct DataManagementView: View {
                 Button("选择加密恢复包") { filePicker = true }.disabled(busy || password.isEmpty)
                 if let archive {
                     Text("已校验 \(previewRecordCount) 条有效记录、\(previewDeletedCount) 个删除标记和 \(archive.photos.count) 张照片")
+                    if archive.personalRestoreRevision != nil {
+                        Text("这个本机版本也会恢复缺少的头像和个人性别。").font(.caption).foregroundStyle(.secondary)
+                    }
                     Toggle("冲突时采用恢复包内容", isOn: $preferIncoming)
                     Text("采用恢复包时，也会应用其中的删除标记；默认保留当前内容。")
                         .font(.caption).foregroundStyle(.secondary)
@@ -90,12 +152,11 @@ struct DataManagementView: View {
                 Button("创建服务器完整导出任务") { Task { await exportServer(format: "archive") } }.disabled(model.session == nil || password.count < 10 || busy)
                 Button("创建 CSV 查看文件") { Task { await exportServer(format: "csv") } }.disabled(model.session == nil || password.count < 10 || busy)
                 if !serverTaskId.isEmpty { Button("查看导出进度并下载") { Task { await checkExport() } } }
-                Text("服务器导出仅包含已同步数据。CSV 为明文，仅导出自己的记录。").font(.caption).foregroundStyle(.secondary)
+                Text("云端导出仅包含云端已有记录；完整保留当前手机内容请使用本机导出。CSV 为明文，仅导出自己的记录。").font(.caption).foregroundStyle(.secondary)
             }
             if busy { ProgressView("正在处理数据") }
             if !message.isEmpty { Section { Text(message).font(.subheadline) } }
             Section("清理与删除") {
-                LabeledContent("待同步记录", value: String(model.pendingCount))
                 FormField(title: "账号密码") { SecureField("删除服务器数据时填写", text: $accountPassword) }
                 Button("清除本机副本（保留版本备份）", role: .destructive) { deleteAction = "local"; confirmDelete = true }
                 Button("删除服务器全部个人数据", role: .destructive) { deleteAction = "data"; confirmDelete = true }.disabled(model.session == nil)
@@ -113,21 +174,8 @@ struct DataManagementView: View {
                 Text("清除本机副本或注销服务器账号不会代你销毁已导出到文件或保存的本机版本。若不再保留，请先删除当前空间的版本与迁移备份，并在文件 App 中删除另存的个人包。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section("恢复同步基线") {
-                Button("确认保留当前服务器，重建同步") {
-                    model.perform {
-                        let store = try model.requireStore()
-                        try await store.setMetadata("sync_cursor", value: nil)
-                        try await store.setMetadata("epoch", value: nil)
-                        try await store.setMetadata("instance_id", value: nil)
-                        await model.sync()
-                    }
-                }
-                Text("服务器恢复备份或迁移后可重建。数据代际变化时先导出需要保留的本机记录，再清除本机副本并重新登录。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
         }
-        .navigationTitle("数据管理")
+        .navigationTitle("备份与恢复")
         .fileImporter(isPresented: $filePicker, allowedContentTypes: [UTType(filenameExtension: "bjar") ?? .data]) { result in
             guard let captured = editingContext, captured == model.localDataContext else { return }
             let secret = password
@@ -147,7 +195,7 @@ struct DataManagementView: View {
             }
         }
         .sheet(item: $shared) { value in ShareSheet(items: [value.url]) }
-        .confirmationDialog("请先确认导出与待同步数据。此操作会清理所选范围的数据。", isPresented: $confirmDelete) {
+        .confirmationDialog("请先导出需要保留的记录。本机内容可能尚未存在于云端，此操作会清理所选范围的数据。", isPresented: $confirmDelete) {
             Button("确认执行删除", role: .destructive) { Task { await delete() } }
             Button("取消", role: .cancel) {}
         }
@@ -267,7 +315,7 @@ struct DataManagementView: View {
             try model.checkLocalContext(context)
             try? FileManager.default.removeItem(at: value.temporaryDirectory)
             archive = nil
-            message = "已导入 \(count) 条记录，登录后可同步"
+            message = "已导入 \(count) 条记录"
         } catch { if context == model.localDataContext { message = error.localizedDescription } }
     }
 

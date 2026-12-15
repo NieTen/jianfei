@@ -1,73 +1,179 @@
 import SwiftUI
 
+/// “我的”首页：只放身份卡和直达入口，不放说明文字；入口名称与目标页面标题一致。
 struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
+    @State private var confirmLogout = false
+    @State private var logoutContext: UUID?
+    @State private var loggingOut = false
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                PageHeading(title: "我的健康日常", subtitle: "按自己的习惯，安排每一天。", artwork: .profile)
-                Surface {
-                    HStack(spacing: 16) {
-                        Text(String((model.profile.displayName.isEmpty ? "我" : model.profile.displayName).prefix(1)))
-                            .font(.system(.title, design: .rounded, weight: .medium))
-                            .foregroundStyle(.white).frame(width: 66, height: 66)
-                            .background(Palette.heroGradient, in: RoundedRectangle(cornerRadius: 23))
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 7) {
-                            Text(model.profile.displayName.isEmpty ? "我的记录" : model.profile.displayName)
-                                .font(.title3.weight(.semibold)).foregroundStyle(Palette.ink)
-                            StatusPill(title: model.session == nil ? "本机离线记录" : "已登录",
-                                       symbol: model.session == nil ? "iphone" : "checkmark.icloud")
-                        }
-                        Spacer()
+            VStack(spacing: 16) {
+                profileCard
+
+                menuGroup {
+                    settingsLink("身体档案", symbol: "person.text.rectangle", color: Palette.teal, id: "body") {
+                        ProfileEditorView()
                     }
-                    Divider()
-                    NavigationLink { ProfileEditorView() } label: { SettingsRow(title: "身体档案与目标", symbol: "person.text.rectangle") }
-                    NavigationLink { MeasurementEditorView() } label: { SettingsRow(title: "身体组成与围度", symbol: "figure.stand", color: Palette.purple) }
-                }
-                Text("连接与数据").font(.headline).foregroundStyle(Palette.ink).padding(.horizontal, 4)
-                Surface {
+                    rowDivider
+                    settingsLink("单位与餐次", symbol: "scalemass", color: Palette.purple, id: "preferences") {
+                        UsagePreferencesView()
+                    }
+                    rowDivider
+                    settingsLink("常用食物", symbol: "bookmark", color: Palette.peach, id: "favorites") {
+                        FavoritesManagementView()
+                    }
+                    rowDivider
+                    settingsLink("提醒与通知", symbol: "bell", color: Palette.peach, id: "reminders") {
+                        ReminderSettingsView()
+                    }
                     if model.canUseAI {
-                        NavigationLink { AISettingsView() } label: {
-                            SettingsRow(title: "AI 与个性化估算", symbol: "sparkle",
-                                        detail: model.isCloudMode ? model.cloudAI.text("model_id") : (model.aiConfiguration.configured ? model.aiConfiguration.model : "设置接口与模型"), color: Palette.purple)
-                        }
-                        Divider()
-                    }
-                    NavigationLink { CloudAccountView() } label: {
-                        SettingsRow(title: "云端账号与 SVIP", symbol: "person.crop.circle", detail: model.isCloudMode ? model.aiAccessMessage : "云端登录与会员状态")
-                    }
-                    if !model.isCloudMode {
-                        NavigationLink { ConnectionSettingsView() } label: {
-                            SettingsRow(title: "私有服务器与账号", symbol: "externaldrive", detail: "后台地址保存后自动使用")
+                        rowDivider
+                        settingsLink("AI 与估算偏好", symbol: "sparkles", color: Palette.purple, id: "ai") {
+                            AISettingsView()
                         }
                     }
-                    NavigationLink { HealthSettingsView() } label: { SettingsRow(title: "健康权限与历史回填", symbol: "heart", color: Palette.peach) }
-                    NavigationLink { SyncStatusView() } label: { SettingsRow(title: "同步状态与冲突", symbol: "arrow.triangle.2.circlepath") }
-                    NavigationLink { DeviceManagementView() } label: { SettingsRow(title: "设备与登录管理", symbol: "iphone.gen3", color: Palette.purple) }
-                    NavigationLink { DataManagementView() } label: { SettingsRow(title: "导出、恢复与删除", symbol: "tray.and.arrow.down") }
                 }
-                Text("使用偏好").font(.headline).foregroundStyle(Palette.ink).padding(.horizontal, 4)
-                Surface {
-                    Picker("本机体重单位", selection: Binding(get: { model.weightUnit }, set: { model.setWeightUnit($0) })) {
-                        ForEach(WeightUnit.allCases) { Text($0.title).tag($0) }
-                    }.tint(Palette.teal)
-                    Text("体重、目标、历史和伙伴数据统一换算显示，后续录入自动沿用。")
-                        .font(.caption).foregroundStyle(Palette.secondary)
-                    Divider()
-                    NavigationLink { ReminderSettingsView() } label: { SettingsRow(title: "提醒与通知", symbol: "bell", color: Palette.peach) }
-                    NavigationLink { FavoritesManagementView() } label: { SettingsRow(title: "常用食物", symbol: "bookmark", color: Palette.peach) }
+
+                menuGroup {
+                    settingsLink("苹果健康", symbol: "heart", color: Palette.peach, id: "health") {
+                        HealthSettingsView()
+                    }
+                    rowDivider
+                    settingsLink("账号与隐私", symbol: "lock.shield", color: Palette.teal, id: "privacy") {
+                        SecurityPrivacyView()
+                    }
+                    rowDivider
+                    settingsLink("备份与恢复", symbol: "externaldrive", color: Palette.sage, id: "data") {
+                        DataManagementView()
+                    }
                 }
-                VStack(alignment: .leading, spacing: 12) {
-                    Label("记录与隐私，由你掌握", systemImage: "lock.shield").font(.subheadline.weight(.medium)).foregroundStyle(Palette.ink)
-                    Text("所有主动记录先保存到手机。个人同步、伙伴共享和外部 AI 处理分别控制。")
-                    Text("导出文件由你保管密码。仅本机数据可通过加密导出包恢复，卸载前请确认备份。")
-                    PrivacyNote()
-                    Text("并肩 · 0.1.10").font(.caption2).accessibilityIdentifier("page.end.settings")
-                }.font(.caption).foregroundStyle(Palette.secondary).padding(.horizontal, 4)
-            }.padding(16).buttonStyle(.plain)
-        }.background(Palette.canvas).navigationTitle("").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .topBarLeading) { Text("我的").font(.title3.bold()).foregroundStyle(Palette.ink) } }
+
+                accountAction
+
+                Text("并肩 " + appVersion)
+                    .font(.caption2).foregroundStyle(Palette.secondary)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityIdentifier("page.end.settings")
+            }
+            .padding(16)
+            .buttonStyle(.plain)
+        }
+        .background(Palette.canvas)
+        .navigationTitle("我的")
+        .navigationBarTitleDisplayMode(.inline)
+        .alert("退出登录？", isPresented: $confirmLogout) {
+            Button("取消", role: .cancel) {}
+            Button("确认退出", role: .destructive) {
+                guard !loggingOut, logoutContext == model.localDataContext, model.session != nil else { return }
+                loggingOut = true
+                Task {
+                    defer { loggingOut = false }
+                    guard logoutContext == model.localDataContext else { return }
+                    await model.logout()
+                }
+            }
+        } message: {
+            Text("此设备将退出当前账号。已保存的记录会保留，重新登录后可以查看。")
+        }
+        .onChange(of: model.localDataContext) { _, _ in
+            logoutContext = nil
+            confirmLogout = false
+        }
+    }
+
+    // MARK: - 身份卡：只显示头像、昵称和会员徽章
+
+    private var profileCard: some View {
+        NavigationLink {
+            PersonalInfoView()
+        } label: {
+            Surface {
+                HStack(spacing: 16) {
+                    PersonalAvatarView()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(model.personalDisplayName)
+                            .font(.title2.bold()).foregroundStyle(Palette.ink)
+                            .lineLimit(1)
+                        membershipBadge
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
+                        .foregroundStyle(Palette.secondary).accessibilityHidden(true)
+                }
+            }
+        }
+        .accessibilityLabel("个人信息")
+        .accessibilityValue([model.personalDisplayName, model.personalSexDisplayName, membershipLabel].joined(separator: "，"))
+        .accessibilityIdentifier("settings.profile")
+    }
+
+    private var membershipLabel: String {
+        if model.hasSVIPIdentity { return "SVIP 会员" }
+        if model.session != nil, model.isCloudMode, model.entitlements.isEmpty { return "SVIP 身份尚未确认" }
+        return "SVIP 未开通"
+    }
+
+    private var membershipBadge: some View {
+        let active = model.hasSVIPIdentity
+        return Label("SVIP", systemImage: active ? "crown.fill" : "crown")
+            .font(.caption.weight(.bold))
+            .foregroundStyle(active ? Palette.peach : Color.secondary)
+            .padding(.horizontal, 10).padding(.vertical, 4)
+            .background(active ? Palette.warm : Color.secondary.opacity(0.12), in: Capsule())
+    }
+
+    // MARK: - 登录与退出
+
+    @ViewBuilder
+    private var accountAction: some View {
+        if model.session != nil {
+            Button(role: .destructive) {
+                logoutContext = model.localDataContext
+                confirmLogout = true
+            } label: {
+                Text("退出登录").font(.body.weight(.semibold)).foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, minHeight: 50)
+                    .background(Palette.card, in: RoundedRectangle(cornerRadius: 16))
+            }
+            .disabled(loggingOut)
+            .accessibilityIdentifier("settings.logout")
+        } else {
+            NavigationLink { CloudAccountView() } label: {
+                Text("登录或注册").font(.body.weight(.semibold)).foregroundStyle(Palette.teal)
+                    .frame(maxWidth: .infinity, minHeight: 50)
+                    .background(Palette.card, in: RoundedRectangle(cornerRadius: 16))
+            }
+            .accessibilityIdentifier("settings.login")
+        }
+    }
+
+    // MARK: - 布局
+
+    private var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    }
+
+    private var rowDivider: some View {
+        Divider().padding(.leading, 73)
+    }
+
+    private func menuGroup<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(spacing: 0) { content() }
+            .background(Palette.card, in: RoundedRectangle(cornerRadius: 20))
+            .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(Palette.border, lineWidth: 0.5).allowsHitTesting(false) }
+    }
+
+    private func settingsLink<Destination: View>(_ title: String, symbol: String, color: Color, id: String,
+                                                 @ViewBuilder destination: () -> Destination) -> some View {
+        NavigationLink(destination: destination()) {
+            SettingsRow(title: title, symbol: symbol, color: color)
+                .padding(.vertical, 4).padding(.horizontal, 16)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(title)
+        .accessibilityIdentifier("settings." + id)
     }
 }
 
@@ -87,6 +193,8 @@ struct ConnectionSettingsView: View {
     @State private var accountErrors: [AccountField: String] = [:]
     @State private var submitted = false
     @State private var busy = false
+    @State private var changingIdentity = false
+    @State private var operationID = UUID()
 
     private var accountInput: AccountInput {
         AccountInput(username: username, password: password, displayName: displayName)
@@ -106,23 +214,28 @@ struct ConnectionSettingsView: View {
                     TextField("http:// 或 https://服务器地址", text: $model.serverURL).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                 }
                 Button("保存后台地址") {
-                    model.perform { try await model.saveServerAddress(model.serverURL); model.notice = "地址已保存，后续启动自动使用" }
+                    let address = model.serverURL
+                    run(changesIdentity: true) { context in
+                        defer { if context != model.localDataContext { clearPrivateCredentials() } }
+                        try await model.saveServerAddress(address)
+                        model.notice = "地址已保存，后续启动自动使用"
+                    }
                 }
-                Button("测试后台连接") { model.perform { try await model.checkConnection() } }
+                Button("测试后台连接") {
+                    run(changesIdentity: true) { context in
+                        defer { if context != model.localDataContext { clearPrivateCredentials() } }
+                        try await model.checkConnection()
+                    }
+                }
                 Button(discovery.searching ? "重新发现内网服务" : "发现内网服务") { discovery.start() }
                 ForEach(discovery.servers) { server in Button(server.name) { model.serverURL = server.url } }
                 Text("支持 HTTP 和 HTTPS。HTTP 明文传输，建议仅在可信局域网使用；HTTPS 内网证书需要在 iPhone 中建立信任。").font(.caption).foregroundStyle(.secondary)
             }
-            Section("个人同步") {
-                Toggle("允许个人记录同步到该服务器", isOn: $model.syncEnabled)
-                Text("开启后会上传本机待同步记录。共享给伙伴还需另行授权。").font(.caption).foregroundStyle(.secondary)
-            }
             if let session = model.session {
                 Section("当前账号") {
                     LabeledContent("称呼", value: session.displayName)
-                    Text("用户标识 \(session.userId)").font(.caption).textSelection(.enabled)
-                    Button("立即同步") { Task { await model.sync() } }
-                    Button("退出登录", role: .destructive) { Task { await model.logout() } }
+                    NavigationLink("设备管理") { DeviceManagementView() }
+                    NavigationLink("权限与授权") { PrivacyPermissionsView() }
                 }
             } else {
                 Section("登录或开户") {
@@ -130,7 +243,7 @@ struct ConnectionSettingsView: View {
                     AccountFieldsView(username: $username, password: $password, displayName: $displayName,
                                       registration: registration, errors: accountErrors).disabled(busy)
                     Toggle("将当前未绑定的离线记录关联到此账号", isOn: $mergeLocal)
-                    Button(registration ? "开户并登录" : "登录") { Task { await authenticate() } }.buttonStyle(FilledActionStyle()).disabled(busy)
+                    Button(registration ? "开户并登录" : "登录", action: authenticate).buttonStyle(FilledActionStyle()).disabled(busy)
                     if busy { ProgressView() }
                     Button("使用恢复凭据重设密码") { recovering = true }
                 }
@@ -143,8 +256,15 @@ struct ConnectionSettingsView: View {
                 }
             }
         }
-        .navigationTitle("服务器与账号")
+        .disabled(busy)
+        .navigationTitle(model.session == nil ? "私有服务器登录" : "私有服务器")
         .onDisappear { discovery.stop() }
+        .onChange(of: model.localDataContext) { _, _ in
+            guard !(busy && changingIdentity) else { return }
+            operationID = UUID(); busy = false
+            username = ""; password = ""; displayName = ""; recoveryCode = ""; savedRecovery = ""
+            accountErrors = [:]; submitted = false; recovering = false; error = nil
+        }
         .onChange(of: accountInput) { previous, value in
             if submitted { accountErrors = value.updatedErrors(from: previous, errors: accountErrors, registration: registration) }
         }
@@ -157,18 +277,22 @@ struct ConnectionSettingsView: View {
                     FormField(title: "恢复凭据") { SecureField("恢复凭据", text: $recoveryCode) }
                     FormField(title: "新密码") { SecureField("至少 10 位", text: $password) }
                     Button("重设密码") {
-                        Task {
-                            do {
-                                try await model.api.configure(model.serverURL)
-                                let response = try await model.api.send("auth/recover", method: "POST", body: [
-                                    "username": .string(username), "recovery_code": .string(recoveryCode), "new_password": .string(password)
-                                ], authenticated: false)
-                                savedRecovery = response.object?.text("recovery_code") ?? ""
-                                recovering = false
-                            } catch { errorTitle = "重设密码未完成"; self.error = error.localizedDescription }
+                        let address = model.serverURL, name = username, code = recoveryCode, replacement = password
+                        errorTitle = "重设密码未完成"
+                        run { context in
+                            try await model.api.configure(address)
+                            try model.checkLocalContext(context)
+                            let apiContext = await model.api.requestContext()
+                            try model.checkLocalContext(context)
+                            let response = try await model.api.send("auth/recover", method: "POST", body: [
+                                "username": .string(name), "recovery_code": .string(code), "new_password": .string(replacement)
+                            ], authenticated: false, expectedContext: apiContext)
+                            try model.checkLocalContext(context)
+                            savedRecovery = response.object?.text("recovery_code") ?? ""
+                            password = ""; recoveryCode = ""; recovering = false
                         }
                     }
-                }.navigationTitle("恢复账号").toolbar { Button("关闭") { recovering = false } }
+                }.disabled(busy).navigationTitle("恢复账号").toolbar { Button("关闭") { recovering = false }.disabled(busy) }
             }
         }
         .alert(errorTitle, isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
@@ -176,28 +300,46 @@ struct ConnectionSettingsView: View {
         } message: { Text(error ?? "") }
     }
 
-    private func authenticate() async {
+    private func authenticate() {
         submitted = true
         accountErrors = accountInput.validationErrors(registration: registration)
         guard accountErrors.isEmpty else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            try await model.authenticate(username: username, password: password, displayName: displayName,
-                                         register: registration, mergeLocal: mergeLocal)
+        let input = accountInput, registering = registration, merge = mergeLocal
+        errorTitle = registering ? "开户未完成" : "登录未完成"
+        run(changesIdentity: true) { _ in
+            try await model.authenticate(username: input.username, password: input.password, displayName: input.displayName,
+                                         register: registering, mergeLocal: merge)
             savedRecovery = model.session?.recoveryCode ?? ""
-            submitted = false
-            accountErrors = [:]
-            password = ""
-        } catch {
-            if let apiError = error as? APIError {
-                for (key, message) in apiError.fieldErrors {
-                    if let field = AccountField(rawValue: key) { accountErrors[field] = message }
+            submitted = false; accountErrors = [:]; password = ""
+        }
+    }
+
+    private func clearPrivateCredentials() {
+        username = ""; password = ""; displayName = ""; recoveryCode = ""; savedRecovery = ""
+        accountErrors = [:]; submitted = false; recovering = false
+    }
+
+    private func run(changesIdentity: Bool = false, _ operation: @escaping @MainActor (UUID) async throws -> Void) {
+        guard !busy else { return }
+        let context = model.localDataContext, token = UUID()
+        operationID = token
+        busy = true
+        changingIdentity = changesIdentity
+        error = nil
+        Task {
+            defer { if operationID == token { busy = false; changingIdentity = false } }
+            do {
+                try model.checkLocalContext(context)
+                try await operation(context)
+            } catch is CancellationError { }
+            catch {
+                guard operationID == token, changesIdentity || context == model.localDataContext else { return }
+                if let apiError = error as? APIError {
+                    for (key, message) in apiError.fieldErrors {
+                        if let field = AccountField(rawValue: key) { accountErrors[field] = message }
+                    }
                 }
-            }
-            if accountErrors.isEmpty {
-                errorTitle = registration ? "开户未完成" : "登录未完成"
-                self.error = error.localizedDescription
+                if accountErrors.isEmpty { self.error = error.localizedDescription }
             }
         }
     }
@@ -205,41 +347,106 @@ struct ConnectionSettingsView: View {
 
 struct DeviceManagementView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
     @State private var devices: [JSONObject] = []
+    @State private var loading = false
+    @State private var busy = false
+    @State private var loadID = UUID()
+    @State private var error: String?
+    @State private var selectedDevice: JSONObject?
+    @State private var confirmRevoke = false
+    @State private var confirmLogoutAll = false
+
     var body: some View {
         AppList {
             FormIntro(title: "管理已登录的设备", subtitle: "查看设备状态，移除不再使用的登录。", symbol: "iphone.gen3", color: Palette.purple)
-            Section {
-                Text("同一账号可在多台 iPhone 使用。换机登录后拉取记录，编辑冲突由你选择合并。")
-                    .font(.subheadline)
-            }
-            ForEach(devices.indices, id: \.self) { index in
-                let device = devices[index]
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(device.text("name")).font(.headline)
-                    Text(device.text("id")).font(.caption2).foregroundStyle(.secondary)
-                    Text(device["revoked_at"]?.string == nil ? "有效设备" : "已撤销").font(.caption)
-                    if device["revoked_at"]?.string == nil {
-                        Button("撤销此设备", role: .destructive) {
-                            model.perform {
-                                _ = try await model.api.send("auth/revoke-device", method: "POST", body: ["device_id": .string(device.text("id"))])
-                                if device.text("id") == model.deviceId { await model.logout() }
-                                await load()
-                            }
+            if model.session != nil {
+                Section {
+                    Text("撤销设备后，它将不能继续访问此账号。撤销当前手机会退出本次登录，本机记录仍会保留。")
+                        .font(.subheadline)
+                }
+                ForEach(devices.indices, id: \.self) { index in
+                    let device = devices[index]
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(device.text("name")).font(.headline)
+                        if device.text("id") == model.deviceId { Text("当前设备").font(.caption) }
+                        Text(device["revoked_at"]?.string == nil ? "有效设备" : "已撤销").font(.caption)
+                        if device["revoked_at"]?.string == nil {
+                            Button("撤销此设备", role: .destructive) {
+                                selectedDevice = device
+                                confirmRevoke = true
+                            }.disabled(busy)
                         }
                     }
                 }
+                Section {
+                    Button("退出全部设备", role: .destructive) { confirmLogoutAll = true }.disabled(busy)
+                }
+            } else {
+                Section { NavigationLink("登录与注册") { CloudAccountView() } }
             }
-        }.navigationTitle("设备管理").task { await load() }.refreshable { await load() }
+            if loading || busy { ProgressView("正在处理…") }
+        }
+        .navigationTitle("设备管理")
+        .task(id: model.localDataContext) { await load() }
+        .refreshable { await load() }
+        .onChange(of: model.localDataContext) { _, _ in
+            loadID = UUID(); devices = []; selectedDevice = nil
+            confirmRevoke = false; confirmLogoutAll = false; error = nil
+            dismiss()
+        }
+        .alert("撤销这台设备的登录？", isPresented: $confirmRevoke) {
+            Button("确认撤销设备", role: .destructive) {
+                if let selectedDevice { revoke(selectedDevice.text("id")) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { Text("本机记录不会被删除。") }
+        .alert("退出所有设备上的登录？", isPresented: $confirmLogoutAll) {
+            Button("确认退出全部设备", role: .destructive) { revoke(nil) }
+            Button("取消", role: .cancel) {}
+        } message: { Text("所有设备都需要重新登录，本机记录会保留。") }
+        .alert("设备操作未完成", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("知道了", role: .cancel) {}
+        } message: { Text(error ?? "") }
     }
-    private func load() async {
-        do { devices = try await model.api.send("devices").array?.compactMap(\.object) ?? [] }
-        catch { model.errorMessage = error.localizedDescription }
-    }
-}
 
-enum SyncStatusSection: Equatable {
-    case all, logs, commands, failures, conflicts
+    private func load() async {
+        let context = model.localDataContext, token = UUID()
+        loadID = token
+        guard model.session != nil else { devices = []; loading = false; return }
+        loading = true
+        defer { if loadID == token { loading = false } }
+        do {
+            let rows = try await model.api.send("devices").array?.compactMap(\.object) ?? []
+            try model.checkLocalContext(context)
+            guard loadID == token, !Task.isCancelled else { return }
+            devices = rows
+        } catch {
+            if context == model.localDataContext, loadID == token, !Task.isCancelled { self.error = error.localizedDescription }
+        }
+    }
+
+    private func revoke(_ device: String?) {
+        guard !busy else { return }
+        let context = model.localDataContext
+        busy = true
+        Task {
+            defer { if context == model.localDataContext { busy = false } }
+            do {
+                try model.checkLocalContext(context)
+                if let device {
+                    let apiContext = await model.api.requestContext()
+                    try model.checkLocalContext(context)
+                    _ = try await model.api.send("auth/revoke-device", method: "POST", body: ["device_id": .string(device)], expectedContext: apiContext)
+                    try model.checkLocalContext(context)
+                    if device == model.deviceId { await model.logout() }
+                    else { await load() }
+                } else {
+                    try await model.logoutAll()
+                }
+            } catch { if context == model.localDataContext { self.error = error.localizedDescription } }
+        }
+    }
 }
 
 /// 只保存当前页；向前翻页使用首条边界，不积累历史页面数组。
@@ -261,163 +468,6 @@ struct LocalPageControls: View {
     }
 }
 
-struct SyncStatusView: View {
-    @EnvironmentObject private var model: AppModel
-    @State private var overview = LocalSyncOverview()
-    @State private var logs = LocalPage<LocalDiagnosticLog>()
-    @State private var commands = LocalPage<LocalCommandSummary>()
-    @State private var failures = LocalPage<LocalFailedRecord>()
-    @State private var conflicts = LocalPage<LocalConflictSummary>()
-    @State private var loading = false
-    @State private var requestToken = UUID()
-    @State private var loadedContext: UUID?
-    @State private var message: String?
-
-    var body: some View {
-        AppList {
-            FormIntro(title: "让记录保持同步", subtitle: "查看同步进度，处理需要确认的记录。", symbol: "arrow.triangle.2.circlepath", color: Palette.teal)
-            Section("同步") {
-                Text(model.syncStatus)
-                LabeledContent("待同步记录", value: String(overview.pendingCount))
-                LabeledContent("失败记录", value: String(overview.failedCount))
-                LabeledContent("待处理冲突", value: String(overview.conflictCount))
-                LabeledContent("离线操作", value: String(overview.commandCount))
-                if let last = overview.lastSync {
-                    LabeledContent("最近同步", value: TimeFormat.parse(last)?.formatted(date: .abbreviated, time: .shortened) ?? last)
-                }
-                Text("待同步数量包含失败和冲突，均为尚未完成的操作；诊断日志单独保留。")
-                    .font(.caption).foregroundStyle(.secondary)
-                Button("立即同步") { Task { await model.sync(); await load() } }.disabled(model.syncing || loading)
-                Button("重试失败记录") {
-                    Task {
-                        let context = model.localDataContext
-                        let changed = await changeQueue { store in try await store.retryFailed() }
-                        guard changed, context == model.localDataContext else { return }
-                        await model.sync()
-                        if context == model.localDataContext { await load() }
-                    }
-                }.disabled(model.syncing || loading || overview.failedCount == 0)
-            }
-            if let message { Section { Text(message).foregroundStyle(.red) } }
-            Section("需要处理的冲突（\(overview.conflictCount)）") {
-                if conflicts.items.isEmpty { Text("本页没有冲突").foregroundStyle(.secondary) }
-                ForEach(conflicts.items) { conflict in
-                    NavigationLink {
-                        ConflictDetailView(conflictId: conflict.id)
-                    } label: {
-                        VStack(alignment: .leading) {
-                            Text("\(conflict.businessDate) · \(conflict.kind)")
-                            Text(conflict.message).font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                controls(for: .conflicts, previous: conflicts.previousCursor, next: conflicts.nextCursor)
-            }
-            Section("失败记录（\(overview.failedCount)）") {
-                if failures.items.isEmpty { Text("本页没有失败记录").foregroundStyle(.secondary) }
-                ForEach(failures.items) { failure in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(failure.message)
-                        Text(failure.entityId).font(.caption2).foregroundStyle(.secondary)
-                    }
-                }
-                controls(for: .failures, previous: failures.previousCursor, next: failures.nextCursor)
-            }
-            Section("离线操作队列（\(overview.commandCount)）") {
-                if commands.items.isEmpty { Text("本页没有排队操作").foregroundStyle(.secondary) }
-                ForEach(commands.items) { command in
-                    VStack(alignment: .leading) {
-                        Text(command.path).font(.caption)
-                        Text(command.priority > 0 ? "授权或退出操作优先发送" : "等待发送").font(.caption2).foregroundStyle(.secondary)
-                    }
-                    .swipeActions {
-                        Button("取消本机排队操作", role: .destructive) {
-                            Task { _ = await changeQueue { store in try await store.removeCommand(command.id) } }
-                        }.disabled(loading || loadedContext != model.localDataContext)
-                    }
-                }
-                controls(for: .commands, previous: commands.previousCursor, next: commands.nextCursor)
-            }
-            Section("最近诊断日志") {
-                Text("最多保留 200 条、14 天；相同诊断在 5 分钟内合并，旧版历史在后台分批整理。")
-                    .font(.caption).foregroundStyle(.secondary)
-                ForEach(logs.items) { log in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(log.message).font(.subheadline)
-                        Text(TimeFormat.parse(log.lastSeenAt)?.formatted(date: .abbreviated, time: .shortened) ?? log.lastSeenAt)
-                            .font(.caption2).foregroundStyle(.secondary)
-                        if log.repeatCount > 1 { Text("重复 \(log.repeatCount) 次").font(.caption2).foregroundStyle(.secondary) }
-                    }
-                }
-                controls(for: .logs, previous: logs.previousCursor, next: logs.nextCursor)
-            }
-        }
-        .navigationTitle("同步状态")
-        .task(id: model.localDataContext) {
-            clearPages()
-            await load()
-        }
-        .refreshable { await load() }
-        .onDisappear { requestToken = UUID() }
-    }
-
-    private func controls(for section: SyncStatusSection, previous: LocalPageCursor?, next: LocalPageCursor?) -> some View {
-        LocalPageControls(previous: previous != nil, next: next != nil, loading: loading,
-            onPrevious: { Task { await load(section, before: previous) } },
-            onNext: { Task { await load(section, after: next) } })
-    }
-
-    private func clearPages() {
-        overview = LocalSyncOverview()
-        logs = LocalPage(); commands = LocalPage(); failures = LocalPage(); conflicts = LocalPage()
-        loadedContext = nil
-        message = nil
-    }
-
-    private func load(_ section: SyncStatusSection = .all, after: LocalPageCursor? = nil, before: LocalPageCursor? = nil) async {
-        let token = UUID(), context = model.localDataContext
-        requestToken = token
-        loading = true
-        defer { if requestToken == token { loading = false } }
-        do {
-            let store = try model.requireStore()
-            let summary = try await store.syncOverview()
-            let logPage = section == .all || section == .logs ? try await store.diagnosticLogsPage(after: after, before: before) : nil
-            let commandPage = section == .all || section == .commands ? try await store.commandsPage(after: after, before: before) : nil
-            let failurePage = section == .all || section == .failures ? try await store.failedRecordsPage(after: after, before: before) : nil
-            let conflictPage = section == .all || section == .conflicts ? try await store.conflictsPage(after: after, before: before) : nil
-            try Task.checkCancellation()
-            guard requestToken == token, model.localDataContext == context, store === (try model.requireStore()) else { return }
-            overview = summary
-            if let logPage { logs = logPage }
-            if let commandPage { commands = commandPage }
-            if let failurePage { failures = failurePage }
-            if let conflictPage { conflicts = conflictPage }
-            loadedContext = context
-            message = nil
-        } catch is CancellationError {
-        } catch {
-            guard requestToken == token, model.localDataContext == context else { return }
-            message = error.localizedDescription
-        }
-    }
-
-    private func changeQueue(_ action: (LocalDatabase) async throws -> Void) async -> Bool {
-        let context = model.localDataContext
-        guard loadedContext == context else { return false }
-        do {
-            let store = try model.requireStore()
-            try await action(store)
-            guard model.localDataContext == context, store === (try model.requireStore()) else { return false }
-            await load()
-            return model.localDataContext == context
-        } catch {
-            if model.localDataContext == context { message = error.localizedDescription }
-            return false
-        }
-    }
-}
-
 struct ConflictDetailView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -431,22 +481,22 @@ struct ConflictDetailView: View {
 
     var body: some View {
         AppList {
-            FormIntro(title: "确认要保留的内容", subtitle: "对照本机与后台版本，再决定如何合并。", symbol: "square.stack.3d.up", color: Palette.peach)
-            if loading { ProgressView("读取冲突详情") }
+            if loading { ProgressView("读取记录") }
             if let message { Text(message).foregroundStyle(.secondary) }
             if let conflict {
                 Section("本机版本") {
-                    Text((try? Codec.json(conflict.local.payload)) ?? "").font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    versionContents(conflict.local)
                 }
-                Section("服务器版本") {
-                    Text(conflict.remote.flatMap { try? Codec.json($0.payload) } ?? "服务器已移除此记录")
-                        .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                Section("账号中的版本") {
+                    versionContents(conflict.remote)
                 }
                 Section {
                     Button(conflict.remote?.deletedAt != nil || conflict.remote == nil ? "将本机内容另存为新记录" : "保留本机内容") {
                         Task { await resolve(conflict, keepLocal: true) }
                     }
-                    Button("采用服务器版本") { Task { await resolve(conflict, keepLocal: false) } }
+                    Button(conflict.remote == nil || conflict.remote?.deletedAt != nil ? "接受删除" : "采用账号中的版本") {
+                        Task { await resolve(conflict, keepLocal: false) }
+                    }
                     Button("手动合并字段") {
                         mergedText = (try? Codec.json(conflict.local.payload)) ?? "{}"
                         showMerge = true
@@ -469,16 +519,36 @@ struct ConflictDetailView: View {
                 .toolbar {
                     Button("提交合并") {
                         Task {
-                            guard var merged = conflict else { return }
+                            guard let original = conflict else { return }
+                            var merged = original
                             do {
                                 merged.local.payload = try JSONDecoder().decode(JSONObject.self, from: Data(mergedText.utf8))
                                 try RecordValidator.validate(merged.local)
-                                await resolve(merged, keepLocal: true)
+                                await resolve(merged, keepLocal: true, expectedLocal: original.local)
                             } catch { message = error.localizedDescription }
                         }
                     }.disabled(loading || loadedContext != model.localDataContext)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func versionContents(_ record: AppRecord?) -> some View {
+        if let record, record.deletedAt == nil {
+            LabeledContent("记录日期", value: record.businessDate)
+            if record.kind == "weight", let weight = record.decode(WeightEntry.self) {
+                LabeledContent("体重", value: model.weightUnit.formatted(kilograms: weight.correctedWeightKg ?? weight.weightKg))
+            } else if record.kind == "meal", let meal = record.decode(MealEntry.self) {
+                LabeledContent("餐次", value: MealTypes.name(meal.mealType))
+                if !meal.items.isEmpty { Text(meal.items.map(\.name).joined(separator: "、")) }
+            }
+            DisclosureGroup("查看完整内容") {
+                Text((try? Codec.json(record.payload)) ?? "")
+                    .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+            }
+        } else {
+            Text("已删除").foregroundStyle(.secondary)
         }
     }
 
@@ -494,18 +564,18 @@ struct ConflictDetailView: View {
             guard context == model.localDataContext, store === (try model.requireStore()) else { return }
             conflict = value
             loadedContext = context
-            if value == nil { message = "这条冲突已处理，请返回同步状态刷新。" }
+            if value == nil { message = "这条记录已经处理好了。" }
         } catch is CancellationError {
         } catch { if context == model.localDataContext { message = error.localizedDescription } }
     }
 
-    private func resolve(_ value: SyncConflict, keepLocal: Bool) async {
+    private func resolve(_ value: SyncConflict, keepLocal: Bool, expectedLocal: AppRecord? = nil) async {
         let context = model.localDataContext
         guard loadedContext == context else { return }
         loading = true
         defer { if context == model.localDataContext { loading = false } }
         do {
-            try await model.resolveConflict(value, keepLocal: keepLocal)
+            try await model.resolveConflict(value, keepLocal: keepLocal, expectedLocal: expectedLocal)
             guard context == model.localDataContext else { return }
             showMerge = false
             dismiss()

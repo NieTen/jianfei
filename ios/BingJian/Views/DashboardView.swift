@@ -25,10 +25,21 @@ struct DashboardView: View {
                     Label("身体与活动", systemImage: "heart").font(.headline).foregroundStyle(Palette.ink)
                     adaptiveRow {
                         MetricView(title: "最近体重", value: displayedWeight(model.summary.weight), unit: model.weightUnit.name)
-                        MetricView(title: "所选日期步数", value: model.summary.steps, unit: "步")
+                        MetricView(title: "步数", value: model.summary.steps, unit: "步")
+                    }
+                    adaptiveRow {
+                        MetricView(title: model.summary.workoutCount > 0 ? "运动 \(model.summary.workoutCount) 次" : "运动",
+                                   value: model.summary.workoutMinutes, unit: "分钟")
+                        MetricView(title: "运动消耗", value: displayedEnergy(model.summary.workoutKcal), unit: model.profile.energyUnit)
                     }
                     if let target = model.goal.targetWeightKg {
                         Text("个人目标 \(displayedWeight(target)?.concise ?? "") \(model.weightUnit.name)").font(.caption).foregroundStyle(Palette.secondary)
+                    }
+                    if !model.healthEnabled {
+                        Button { model.perform { try await model.authorizeHealth() } } label: {
+                            Label("连接苹果健康", systemImage: "heart.circle").font(.subheadline.weight(.medium))
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }.buttonStyle(.bordered).accessibilityIdentifier("dashboard.health")
                     }
                     Divider().overlay(Palette.border)
                     NavigationLink { HealthDetailView() } label: {
@@ -53,12 +64,6 @@ struct DashboardView: View {
                         }
                     }
                 }.buttonStyle(.plain)
-                HStack {
-                    Image(systemName: model.syncing ? "arrow.triangle.2.circlepath" : "externaldrive")
-                    Text(model.syncStatus).lineLimit(2)
-                    Spacer()
-                    if model.pendingCount > 0 { Text("\(model.pendingCount) 待同步") }
-                }.font(.caption).foregroundStyle(Palette.secondary)
                 PrivacyNote().accessibilityElement(children: .combine).accessibilityIdentifier("page.end.today")
             }.padding(.horizontal, 16).padding(.vertical, 18)
         }
@@ -73,7 +78,7 @@ struct DashboardView: View {
         } }
         .refreshable {
             if model.healthEnabled { try? await model.refreshHealth() }
-            await model.sync()
+            model.requestBackgroundSync()
         }
         .sheet(isPresented: $showWeight) { NavigationStack { WeightEditorView() } }
         .sheet(isPresented: $showMeal) { NavigationStack { MealEditorView() } }
@@ -101,6 +106,14 @@ struct DashboardView: View {
             adaptiveRow {
                 heroMetric("已记录摄入", value: model.summary.intake)
                 heroMetric("当前消耗估算", value: model.summary.expenditure)
+            }
+            // 消耗拆分：基础（静息）+ 活动（含运动），两项相加等于上方“当前消耗估算”；
+            // 仅按活动水平估算时没有可拆分的实测活动，不显示。
+            if model.summary.resting != nil, model.summary.active != nil {
+                adaptiveRow {
+                    heroDetail("基础消耗", value: model.summary.resting)
+                    heroDetail("活动消耗", value: model.summary.active)
+                }
             }
             Rectangle().fill(.white.opacity(0.16)).frame(height: 1)
             VStack(alignment: .leading, spacing: 8) {
@@ -137,6 +150,14 @@ struct DashboardView: View {
                 .font(.system(.largeTitle, design: .rounded, weight: .semibold)).monospacedDigit()
                 .lineLimit(1).minimumScaleFactor(0.7)
             Text(value == nil ? "等待记录" : model.profile.energyUnit).font(.caption).foregroundStyle(Palette.mint)
+        }.frame(maxWidth: .infinity, alignment: .leading).accessibilityElement(children: .combine)
+    }
+
+    private func heroDetail(_ title: String, value: Double?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(title).font(.caption).foregroundStyle(Palette.mint)
+            Text(displayedEnergy(value).map { "\($0.concise) \(model.profile.energyUnit)" } ?? "—")
+                .font(.subheadline.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
         }.frame(maxWidth: .infinity, alignment: .leading).accessibilityElement(children: .combine)
     }
 

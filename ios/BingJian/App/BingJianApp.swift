@@ -102,6 +102,15 @@ struct MainTabs: View {
             AppTabBar(selection: $selection)
         }
         .toolbarBackground(Palette.canvas, for: .navigationBar)
+        // 首次进入主页面（含完成引导后）检查健康授权，未授权时主动提醒，而不是等用户去设置里找。
+        .task { await model.evaluateHealthPrompt() }
+        .alert("连接苹果健康", isPresented: $model.healthPromptVisible) {
+            Button("连接") { model.perform { try await model.authorizeHealth() } }
+            Button("不再提醒") { model.muteHealthPrompt() }
+            Button("以后再说", role: .cancel) {}
+        } message: {
+            Text("读取步数、活动能量和运动记录后，消耗与能量差额会算得更完整。只读取今天起的数据。")
+        }
     }
 
     @ViewBuilder

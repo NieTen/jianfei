@@ -23,7 +23,6 @@ struct AIConnectionEditorView: View {
                     Text(model.aiAccessMessage)
                     Text("手动记录、营养库和已保存的食物明细仍可使用。")
                         .font(.caption).foregroundStyle(.secondary)
-                    NavigationLink("查看云端账号状态") { CloudAccountView() }
                 }
             } else if model.isCloudMode {
                 cloudSections
@@ -79,6 +78,9 @@ struct AIConnectionEditorView: View {
         FormIntro(title: "云端餐食识别", subtitle: "选择可用模型，并确认照片处理授权。", symbol: "sparkles", color: Palette.purple)
         Section("云端提供的服务") {
             LabeledContent("处理方", value: model.cloudAI.text("provider_name", fallback: "尚未配置"))
+            if let remaining = model.entitlements["quota"]?.object?.number("remaining") {
+                LabeledContent("今日剩余识别次数", value: String(Int(remaining)))
+            }
             if !models.isEmpty {
                 Picker("识别模型", selection: $cloudModelID) {
                     Text("请选择模型").tag("")
@@ -175,7 +177,6 @@ struct AIConnectionEditorView: View {
                 Button("保存 AI 设置", action: saveLegacy).buttonStyle(FilledActionStyle()).disabled(loading)
                 if loading { ProgressView() }
                 if !message.isEmpty { Text(message).font(.caption).foregroundStyle(.secondary) }
-                if model.aiConfigurationPending { Text("本机设置已保存，等待连接后台后同步").font(.caption).foregroundStyle(.secondary) }
             }
         }
     }

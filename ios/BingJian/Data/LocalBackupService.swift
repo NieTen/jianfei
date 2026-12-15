@@ -97,8 +97,10 @@ actor LocalBackupService {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try protect(root)
         do {
-            let archive = try await LocalArchive.export(store: store, password: secret, includePhotos: true,
-                                                        userId: namespace, includeDeleted: true, allowMissingPhotos: true)
+            let snapshot = try await store.createRecoverySnapshot(at: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+                includePhotos: true, includeDeleted: true, allowMissingPhotos: true, includeLocalPersonalInformation: true)
+            defer { try? FileManager.default.removeItem(at: snapshot.temporaryDirectory) }
+            let archive = try await LocalArchive.export(snapshot, password: secret, includePhotos: true, userId: namespace)
             defer { try? FileManager.default.removeItem(at: archive.deletingLastPathComponent()) }
             let checked = try await LocalArchive.open(archive, password: secret)
             defer { try? FileManager.default.removeItem(at: checked.temporaryDirectory) }
@@ -138,7 +140,16 @@ actor LocalBackupService {
         }
         let archive = base.appendingPathComponent(namespace).appendingPathComponent(entry.id + ".bjar")
         guard try LocalArchive.digest(archive) == entry.sha256 else { throw APIError(code: "BACKUP_CORRUPT", message: "备份文件校验失败") }
-        return try await LocalArchive.open(archive, password: password(namespace: namespace, create: false))
+        var contents = try await LocalArchive.open(archive, password: password(namespace: namespace, create: false))
+        do {
+            if contents.manifest.text("user_id") == namespace, contents.manifest["local_personal_info"]?.object != nil {
+                contents.personalRestoreRevision = try await store.metadata("personal_information_revision_v1") ?? ""
+            }
+            return contents
+        } catch {
+            try? FileManager.default.removeItem(at: contents.temporaryDirectory)
+            throw error
+        }
     }
 
     func removeAll(namespace: String) throws {

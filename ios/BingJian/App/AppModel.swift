@@ -12,7 +12,26 @@ final class AppModel: ObservableObject {
     static let weightUnitPreferenceKey = "preferred_weight_unit"
     @Published private(set) var weightUnit = WeightUnit(rawValue: UserDefaults.standard.string(forKey: AppModel.weightUnitPreferenceKey) ?? "") ?? .kg
     @Published var records: [AppRecord] = []
-    @Published private(set) var localDataContext = UUID()
+    @Published private(set) var localDataContext = UUID() {
+        didSet {
+            personalAvatarData = nil
+            personalSex = "unspecified"
+            personalInfoContext = nil
+            personalInfoRevision = nil
+            personalInfoRefreshID = UUID()
+            hasRecordVersionConflicts = false
+            clearMembershipIdentity()
+        }
+    }
+    @Published private(set) var personalAvatarData: Data?
+    @Published private(set) var personalSex = "unspecified"
+    @Published private(set) var hasSVIPIdentity = false
+    private var personalInfoContext: UUID?
+    private var personalInfoRevision: String?
+    private var personalInfoRefreshID = UUID()
+    private var membershipExpiryTask: Task<Void, Never>?
+    private var membershipCheckedAt: TimeInterval = 0
+    private var membershipLeaseUntil: TimeInterval = 0
     @Published private(set) var entitlements: JSONObject = [:]
     @Published private(set) var cloudAccount: JSONObject = [:]
     @Published private(set) var cloudAI: JSONObject = [:]
@@ -39,10 +58,16 @@ final class AppModel: ObservableObject {
     @Published private(set) var selectedSummary = DailySummary(day: TimeFormat.day())
     @Published private(set) var summaryRefreshing = false
     @Published private(set) var activeProfile = BodyProfile()
-    @Published var session: SessionCredentials?
-    @Published var syncing = false
-    @Published var pendingCount = 0
-    @Published var syncStatus = "记录保存在本机"
+    @Published var session: SessionCredentials? {
+        didSet {
+            if oldValue?.userId != session?.userId || oldValue?.instanceId != session?.instanceId {
+                clearCloudAccess()
+            }
+        }
+    }
+    private(set) var syncing = false
+    private(set) var pendingCount = 0
+    @Published private(set) var hasRecordVersionConflicts = false
     @Published var errorMessage: String?
     @Published var notice: String?
     @Published var conflicts: [SyncConflict] = []
@@ -57,13 +82,31 @@ final class AppModel: ObservableObject {
     @Published var aiConfigurationPending = false
     @Published var aiHasServerKey = false
     @Published var availableAIModels: [AIModelOption] = []
-    @Published var serverURL = UserDefaults.standard.string(forKey: "server_url") ?? ""
+    @Published var serverURL = UserDefaults.standard.string(forKey: "server_url") ?? "" {
+        didSet { if oldValue != serverURL { clearCloudAccess() } }
+    }
     @Published var syncEnabled = UserDefaults.standard.bool(forKey: "sync_enabled") {
-        didSet { UserDefaults.standard.set(syncEnabled, forKey: "sync_enabled") }
+        didSet {
+            UserDefaults.standard.set(syncEnabled, forKey: "sync_enabled")
+            if !syncEnabled {
+                scheduledSyncTask?.cancel()
+                scheduledSyncTask = nil
+                scheduledSyncAt = nil
+                syncOperation?.cancel()
+                syncRequested = false
+                syncRetryFailures = 0
+                syncRetryAfter = nil
+            } else if !oldValue {
+                scheduleSync()
+            }
+        }
     }
     @Published var healthEnabled = UserDefaults.standard.bool(forKey: "health_enabled") {
         didSet { UserDefaults.standard.set(healthEnabled, forKey: "health_enabled") }
     }
+    @Published var healthPromptVisible = false
+    static let healthPromptDayKey = "health_prompt_day"
+    static let healthPromptMutedKey = "health_prompt_muted"
     @Published var aiMode = UserDefaults.standard.string(forKey: "ai_mode") ?? "device" {
         didSet { UserDefaults.standard.set(aiMode, forKey: "ai_mode") }
     }
@@ -83,6 +126,10 @@ final class AppModel: ObservableObject {
     private var refreshTask: Task<Void, Never>?
     private var clockTask: Task<Void, Never>?
     private var syncOperation: Task<SyncReport, Error>?
+    private var scheduledSyncTask: Task<Void, Never>?
+    private var scheduledSyncAt: TimeInterval?
+    private var syncRetryFailures = 0
+    private var syncRetryAfter: TimeInterval?
     private var changingAccount = false
     private var syncContext = UUID()
     private var syncRequested = false
@@ -118,9 +165,13 @@ final class AppModel: ObservableObject {
             try await self.receiveWatchRecord(payload)
         }
         ApplicationDelegate.pushTokenHandler = { [weak self] token in
-            self?.perform {
-                _ = try await self?.api.send("devices/push", method: "POST",
-                    body: ["token": .string(token), "enabled": .bool(true)])
+            Task { @MainActor in
+                guard let self, self.session != nil else { return }
+                let context = self.localDataContext
+                let apiContext = await self.api.requestContext()
+                guard context == self.localDataContext else { return }
+                _ = try? await self.api.send("devices/push", method: "POST",
+                    body: ["token": .string(token), "enabled": .bool(true)], expectedContext: apiContext)
             }
         }
         loadAIConfiguration()
@@ -178,8 +229,8 @@ final class AppModel: ObservableObject {
                     do { try await Task.sleep(for: .seconds(60)) }
                     catch { return }
                     guard let self else { return }
-                    if self.isCloudMode, self.session != nil, self.entitlementLeaseUntil > 0,
-                       ProcessInfo.processInfo.systemUptime + 65 >= self.entitlementLeaseUntil {
+                    if self.isCloudMode, self.session != nil,
+                       self.membershipCheckedAt == 0 || ProcessInfo.processInfo.systemUptime - self.membershipCheckedAt >= 240 {
                         await self.refreshCloudAccount()
                     }
                     self.activeProfile = self.recordIndex.currentProfile()
@@ -216,7 +267,7 @@ final class AppModel: ObservableObject {
         deletionPending = KeychainStore.read("pending_delete:" + namespace) != nil
         try? await processPendingDeletion()
         try? await synchronizeAIConfiguration()
-        if syncEnabled, session != nil { await sync() }
+        requestBackgroundSync()
         BackgroundCoordinator.schedule()
     }
 
@@ -225,7 +276,8 @@ final class AppModel: ObservableObject {
         activeProfile = recordIndex.currentProfile()
         Task { await refreshSelectedSummary() }
         if healthEnabled { scheduleHealthRefresh() }
-        if syncEnabled, session != nil { Task { await sync() } }
+        Task { await evaluateHealthPrompt() }
+        requestBackgroundSync()
     }
 
     func requireStore() throws -> LocalDatabase {
@@ -233,7 +285,7 @@ final class AppModel: ObservableObject {
         return store
     }
 
-    func reload() async {
+    func reload(reportErrors: Bool = true) async {
         let token = UUID()
         let context = localDataContext
         let previousRevision = loadedRecordsRevision
@@ -244,7 +296,10 @@ final class AppModel: ObservableObject {
             let store = try requireStore()
             let changes = try await store.recordChanges(since: previousRevision)
             let count = try await store.pendingCount()
+            let versionConflicts = try await store.hasRecordVersionConflicts()
+            await refreshPersonalInformation(expectedContext: context, store: store)
             guard reloadToken == token, context == localDataContext, store === self.store else { return }
+            hasRecordVersionConflicts = versionConflicts
             // 队列、诊断和云端状态变化不重新读取或发布全部业务记录。
             if changes.isEmpty {
                 loadedRecordsRevision = changes.revision
@@ -287,12 +342,12 @@ final class AppModel: ObservableObject {
                 setWeightUnit(WeightUnit(rawValue: activeProfile.weightUnit) ?? .kg)
             }
             if pendingCount != count { pendingCount = count }
-            // 冲突列表由状态页按游标读取，不在全局刷新中加载全部冲突。
+            // 记录版本页按游标读取双方摘要，不在全局刷新中加载全部冲突。
             await refreshSelectedSummary()
             guard reloadToken == token, context == localDataContext else { return }
             publishWatchContext()
             if prepared.changed { scheduleLocalBackup() }
-        } catch { if context == localDataContext { errorMessage = error.localizedDescription } }
+        } catch { if reportErrors, context == localDataContext { errorMessage = error.localizedDescription } }
     }
 
     func selectToday() {
@@ -357,6 +412,7 @@ final class AppModel: ObservableObject {
     }
 
     func saveProfile(_ value: BodyProfile) async throws {
+        let context = localDataContext
         let pendingProfile = pendingProfileRecord
         let clockChanged = value.timezone != profile.timezone || value.dayStartMinutes != profile.dayStartMinutes
         if clockChanged && challenges.contains(where: { ["scheduled", "active", "paused", "settling"].contains($0.text("status")) }) {
@@ -368,12 +424,14 @@ final class AppModel: ObservableObject {
         if mealsChanged { immediate.routineMeals = profile.routineMeals }
         let currentDay = TimeFormat.day(timezone: value.timezone, startMinutes: value.dayStartMinutes)
         try await saveRecord(AppRecord(kind: "profile", day: currentDay, value: immediate))
+        try checkLocalContext(context)
         if mealsChanged || pendingProfile != nil, let window = TimeFormat.window(currentDay, timezone: value.timezone, startMinutes: value.dayStartMinutes) {
             var scheduled = value
             scheduled.effectiveAt = TimeFormat.iso(window.end)
             let nextDay = TimeFormat.day(window.end, timezone: value.timezone, startMinutes: value.dayStartMinutes)
             try await saveRecord(AppRecord(kind: "profile", day: nextDay, value: scheduled,
                                            id: pendingProfile?.id ?? UUID().uuidString.lowercased()))
+            try checkLocalContext(context)
             notice = "档案已保存，常规餐次将在下一个统计日生效"
         }
     }
@@ -759,7 +817,7 @@ final class AppModel: ObservableObject {
         try? await processPendingDeletion()
         try checkLocalContext(accountContext)
         changingAccount = false
-        if syncEnabled { await sync() }
+        requestBackgroundSync()
     }
 
     func logout() async {
@@ -772,7 +830,6 @@ final class AppModel: ObservableObject {
         healthEnabled = false
         try? await activateUnboundStorage()
         await reload()
-        syncStatus = "已退出登录，原账号记录已锁定保留"
     }
 
     private func activateUnboundStorage() async throws {
@@ -801,41 +858,53 @@ final class AppModel: ObservableObject {
 
     // MARK: - 同步调度与后台任务取消
 
+    func requestBackgroundSync() { scheduleSync() }
+
     func sync() async {
         guard syncEnabled, session != nil, !changingAccount, !deletionPending, let syncEngine else { return }
         if syncing { syncRequested = true; return }
+        if let deadline = syncRetryAfter, deadline > ProcessInfo.processInfo.systemUptime {
+            scheduleSync(after: deadline - ProcessInfo.processInfo.systemUptime)
+            return
+        }
+        scheduledSyncTask?.cancel()
+        scheduledSyncTask = nil
+        scheduledSyncAt = nil
         syncing = true
         let context = syncContext
-        syncStatus = "正在同步"
         defer {
-            syncing = false
-            if syncRequested {
-                syncRequested = false
-                scheduleSync()
+            if context == syncContext {
+                syncing = false
+                syncOperation = nil
+                if syncRequested {
+                    syncRequested = false
+                    scheduleSync()
+                }
             }
         }
         do {
-            try? await synchronizeAIConfiguration()
-            guard context == syncContext, !changingAccount else { return }
+            var configurationNeedsRetry = false
+            do { try await synchronizeAIConfiguration() }
+            catch { configurationNeedsRetry = AutomaticSyncRetry.permits(error) }
+            guard context == syncContext, syncEnabled, !changingAccount else { return }
             let apiContext = await api.requestContext()
-            guard context == syncContext, !changingAccount else { return }
+            guard context == syncContext, syncEnabled, !changingAccount else { return }
             let operation = Task { try await syncEngine.synchronize() }
             syncOperation = operation
             let result = try await operation.value
             guard context == syncContext else { return }
             syncOperation = nil
+            // 部分成功后的冲突和记录也及时呈现，网络诊断不进入全局提示。
+            await reload(reportErrors: false)
+            guard context == syncContext else { return }
+            let needsRetry = result.hasRetryableFailure || configurationNeedsRetry
+            if needsRetry { scheduleSyncRetry() }
             if result.needsContinuation {
-                if result.downloaded > 0 {
-                    await reload()
-                    guard context == syncContext else { return }
-                }
+                if !needsRetry { syncRetryFailures = 0; syncRetryAfter = nil }
                 syncRequested = true
-                syncStatus = "积压数据正在分批同步"
                 return
             }
-            if result.failed > 0 { syncStatus = "\(result.failed) 条记录同步失败，可在同步状态中查看并重试" }
-            else if result.conflicts > 0 { syncStatus = "有 \(result.conflicts) 条记录需要合并" }
-            else { syncStatus = "已同步 · \(Date().formatted(date: .omitted, time: .shortened))" }
+            guard syncEnabled else { return }
             let value = try await api.send("capabilities", expectedContext: apiContext).object ?? [:]
             guard context == syncContext else { return }
             try await updateCapabilities(value)
@@ -843,9 +912,13 @@ final class AppModel: ObservableObject {
             let challengeList = try await api.send("challenges", expectedContext: apiContext).array?.compactMap(\.object) ?? []
             guard context == syncContext else { return }
             challenges = challengeList
-            await reload()
+            if !needsRetry { syncRetryFailures = 0; syncRetryAfter = nil }
         } catch {
-            if context == syncContext { syncStatus = error.localizedDescription }
+            guard context == syncContext else { return }
+            await reload(reportErrors: false)
+            guard context == syncContext else { return }
+            if AutomaticSyncRetry.permits(error) { scheduleSyncRetry() }
+            else { syncRequested = false }
         }
     }
 
@@ -857,19 +930,44 @@ final class AppModel: ObservableObject {
         clearCloudAccess()
         syncContext = UUID()
         syncRequested = false
+        scheduledSyncTask?.cancel()
+        scheduledSyncTask = nil
+        scheduledSyncAt = nil
+        syncRetryFailures = 0
+        syncRetryAfter = nil
         refreshTask?.cancel()
         syncOperation?.cancel()
         _ = try? await syncOperation?.value
         await refreshTask?.value
+        syncing = false
         syncOperation = nil
         refreshTask = nil
     }
 
-    private func scheduleSync() {
-        guard syncEnabled, session != nil else { return }
-        Task {
-            try? await Task.sleep(for: .seconds(1))
-            await sync()
+    private func scheduleSyncRetry() {
+        guard syncEnabled, session != nil, !changingAccount, !deletionPending else { return }
+        syncRetryFailures = min(syncRetryFailures + 1, 7)
+        let delay = AutomaticSyncRetry.delay(afterFailures: syncRetryFailures)
+        syncRetryAfter = ProcessInfo.processInfo.systemUptime + delay
+        scheduleSync(after: delay)
+    }
+
+    private func scheduleSync(after delay: TimeInterval = 1) {
+        guard syncEnabled, session != nil, !changingAccount, !deletionPending else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let deadline = max(now + delay, syncRetryAfter ?? 0)
+        // 连续保存合并成一次任务，前台刷新也不能绕过失败退避。
+        if let scheduledSyncAt, scheduledSyncAt <= deadline { return }
+        scheduledSyncTask?.cancel()
+        scheduledSyncAt = deadline
+        let context = syncContext
+        scheduledSyncTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(max(0, deadline - now))) }
+            catch { return }
+            guard let self, !Task.isCancelled, context == self.syncContext else { return }
+            self.scheduledSyncTask = nil
+            self.scheduledSyncAt = nil
+            await self.sync()
         }
     }
 
@@ -887,7 +985,6 @@ final class AppModel: ObservableObject {
            let previous = try await store.metadata("ai_provider_signature"), previous != signature {
             try checkLocalContext(context)
             externalAIConsent = false
-            notice = "AI 提供方配置已变化，请重新核对外部处理授权"
         }
         try checkLocalContext(context)
         try await store.setMetadata("ai_provider_signature", value: signature)
@@ -1029,7 +1126,7 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(aiConfigurationPending, forKey: "ai_configuration_pending:" + namespace)
         if session != nil && aiConfigurationPending {
             do { try await synchronizeAIConfiguration() }
-            catch is URLError { notice = "AI 设置已保存到本机，后台连接恢复后自动同步" }
+            catch is URLError { notice = "AI 设置已保存到本机" }
         }
     }
 
@@ -1037,8 +1134,10 @@ final class AppModel: ObservableObject {
         guard session != nil else { return }
         if !deploymentChecked, !serverURL.isEmpty { await refreshCloudAccount() }
         guard !isCloudMode else { return }
-        guard session != nil, aiConfigurationPending, !aiConfiguration.useServerDefaults else { return }
+        guard let session, aiConfigurationPending, !aiConfiguration.useServerDefaults else { return }
         let context = localDataContext
+        let apiContext = try await api.requestContext(serverURL: serverURL, session: session)
+        try checkLocalContext(context)
         let key = aiAPIKey()
         let shouldClear = UserDefaults.standard.bool(forKey: "ai_clear_key:" + namespace)
         let suppliedKey: JSONValue = !key.isEmpty ? .string(key) : shouldClear ? .string("") : .null
@@ -1047,7 +1146,7 @@ final class AppModel: ObservableObject {
             "api_key": suppliedKey, "external": .bool(aiConfiguration.external),
             "structured_output": .bool(aiConfiguration.structuredOutput),
             "max_output_tokens": .number(Double(aiConfiguration.maxOutputTokens))
-        ]).object ?? [:]
+        ], expectedContext: apiContext).object ?? [:]
         try checkLocalContext(context)
         aiHasServerKey = response.flag("has_api_key")
         UserDefaults.standard.set(aiHasServerKey, forKey: "ai_server_key:" + namespace)
@@ -1127,35 +1226,46 @@ final class AppModel: ObservableObject {
     }
 
     func processPendingDeletion() async throws {
+        let context = localDataContext
+        let pendingNamespace = namespace
+        let pendingServer = serverURL
         guard let session, let saved = KeychainStore.read("pending_delete:" + namespace),
               let request = try? JSONDecoder().decode(JSONObject.self, from: saved) else { return }
         guard request.text("user_id") == session.userId, request.text("instance_id") == session.instanceId,
               request.text("server_url") == serverURL else { return }
+        let apiContext = try await api.requestContext(serverURL: pendingServer, session: session)
+        try checkLocalContext(context)
         let body = request["body"]?.object ?? [:]
         let response: JSONObject
         do {
-            response = try await api.send(request.text("path"), method: "DELETE", body: body).object ?? [:]
+            response = try await api.send(request.text("path"), method: "DELETE", body: body,
+                                          expectedContext: apiContext).object ?? [:]
         } catch {
+            try checkLocalContext(context)
             let statusData = try? await api.request("data/deletions/\(body.text("request_key"))",
-                authenticated: false, extraHeaders: ["X-Deletion-Receipt": body.text("receipt_secret")])
+                authenticated: false, extraHeaders: ["X-Deletion-Receipt": body.text("receipt_secret")],
+                expectedContext: apiContext)
             guard let statusData, var recovered = try? JSONDecoder().decode(JSONObject.self, from: statusData) else { throw error }
             recovered["receipt"] = .string(body.text("receipt_secret"))
             response = recovered
         }
+        try checkLocalContext(context)
         guard !response.text("receipt").isEmpty else { throw APIError(code: "INVALID_RESPONSE", message: "服务器未返回删除回执") }
         var receipt = response
-        receipt["server_url"] = .string(serverURL)
+        receipt["server_url"] = .string(pendingServer)
         try KeychainStore.save(JSONEncoder().encode(receipt), key: "deletion_receipt")
-        KeychainStore.delete("pending_delete:" + namespace)
+        KeychainStore.delete("pending_delete:" + pendingNamespace)
+        guard await api.clearSession(ifContext: apiContext) else {
+            throw APIError(code: "SESSION_CHANGED", message: "账号或服务器已切换，请重新打开页面")
+        }
+        try checkLocalContext(context)
         deletionPending = false
-        await api.clearSession()
         self.session = nil
         clearCloudAccess()
         localDataContext = UUID()
         syncEnabled = false
         healthEnabled = false
-        syncStatus = "服务器已接受删除，可在数据管理中查询结果"
-        notice = syncStatus
+        notice = "服务器已接受删除，可在“我的 → 备份与恢复”中查询结果"
     }
 
     func cancelPendingDeletion() {
@@ -1169,8 +1279,28 @@ final class AppModel: ObservableObject {
     func authorizeHealth() async throws {
         try await health.authorize()
         healthEnabled = true
+        healthPromptVisible = false
         try await requireStore().setMetadata("health_disabled_after_delete", value: nil)
         scheduleHealthRefresh()
+    }
+
+    /// 进入主页面或回到前台时检查：未开启读取或系统尚未询问过时，主动提醒授权。
+    /// 每天最多提醒一次；选择“不再提醒”后只能在“我的 → 苹果健康”中开启。
+    func evaluateHealthPrompt() async {
+        guard !healthPromptVisible, !deletionPending, health.isAvailable, health.accessIssue == nil,
+              setupCompleted, profileSetupCompleted,
+              !UserDefaults.standard.bool(forKey: Self.healthPromptMutedKey) else { return }
+        let today = TimeFormat.day()
+        guard UserDefaults.standard.string(forKey: Self.healthPromptDayKey) != today else { return }
+        let needsRequest = await health.needsAuthorizationRequest()
+        guard !healthEnabled || needsRequest else { return }
+        UserDefaults.standard.set(today, forKey: Self.healthPromptDayKey)
+        healthPromptVisible = true
+    }
+
+    func muteHealthPrompt() {
+        UserDefaults.standard.set(true, forKey: Self.healthPromptMutedKey)
+        healthPromptVisible = false
     }
 
     func refreshHealth(from start: Date? = nil) async throws {
@@ -1209,8 +1339,10 @@ final class AppModel: ObservableObject {
         scheduleSync()
     }
 
-    func resolveConflict(_ conflict: SyncConflict, keepLocal: Bool) async throws {
-        try await requireStore().resolve(conflict, keepLocal: keepLocal, deviceId: deviceId)
+    func resolveConflict(_ conflict: SyncConflict, keepLocal: Bool, expectedLocal: AppRecord? = nil) async throws {
+        let context = localDataContext
+        try await requireStore().resolve(conflict, keepLocal: keepLocal, deviceId: deviceId, expectedLocal: expectedLocal)
+        try checkLocalContext(context)
         await reload()
         scheduleSync()
     }
@@ -1253,6 +1385,88 @@ enum VNRevision {
     static let current = Int(VNClassifyImageRequest.currentRevision)
 }
 
+// MARK: - 个人资料与独立会员身份
+
+extension AppModel {
+    var personalDisplayName: String {
+        let stored = profile.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !stored.isEmpty { return stored }
+        if session != nil, !cloudAccount.text("display_name").isEmpty { return cloudAccount.text("display_name") }
+        let loggedInName = session?.displayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return loggedInName.isEmpty ? "我的记录" : loggedInName
+    }
+
+    var personalSexDisplayName: String { (PersonalSex(rawValue: personalSex) ?? .unspecified).title }
+
+    private func refreshPersonalInformation(expectedContext: UUID, store: LocalDatabase) async {
+        let requestID = UUID()
+        personalInfoRefreshID = requestID
+        let knownRevision = personalInfoContext == expectedContext ? personalInfoRevision : nil
+        guard let value = try? await store.personalInformation(ifChangedSince: knownRevision), personalInfoRefreshID == requestID,
+              expectedContext == localDataContext, store === self.store else { return }
+        if personalAvatarData != value.avatarData { personalAvatarData = value.avatarData }
+        let sex = PersonalSex(rawValue: value.sex)?.rawValue ?? "unspecified"
+        if personalSex != sex { personalSex = sex }
+        personalInfoContext = expectedContext
+        personalInfoRevision = value.revision
+    }
+
+    func savePersonalInformation(displayName: String, sex: String, avatarData: Data?, avatarChanged: Bool,
+                                 expectedContext: UUID) async throws {
+        try checkLocalContext(expectedContext)
+        let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...40).contains(name.count), PersonalSex(rawValue: sex) != nil else {
+            throw APIError(code: "INVALID_PERSONAL_INFORMATION", message: "昵称请填写 1～40 个字符，并选择有效的性别选项")
+        }
+        let store = try requireStore()
+        var image: Data?
+        if avatarChanged, let avatarData {
+            guard avatarData.count <= 25 * 1024 * 1024 else { throw APIError(code: "IMAGE_TOO_LARGE", message: "请选择小于 25 MB 的头像") }
+            image = try await ImageProcessor.jpeg(avatarData, maximumSide: 512)
+            guard (image?.count ?? 0) <= 512 * 1024 else { throw APIError(code: "IMAGE_TOO_LARGE", message: "这张头像内容过大，请换一张照片") }
+        }
+        try checkLocalContext(expectedContext)
+        try await store.savePersonalInformation(displayName: name, sex: sex, avatarData: image,
+                                               avatarChanged: avatarChanged, deviceId: deviceId)
+        try checkLocalContext(expectedContext)
+        personalInfoContext = nil
+        personalInfoRefreshID = UUID()
+        await reload()
+        try checkLocalContext(expectedContext)
+        scheduleLocalBackup()
+        requestBackgroundSync()
+    }
+
+    private func clearMembershipIdentity() {
+        membershipExpiryTask?.cancel()
+        membershipExpiryTask = nil
+        membershipCheckedAt = 0
+        membershipLeaseUntil = 0
+        hasSVIPIdentity = false
+    }
+
+    private func applyMembershipIdentity(_ value: JSONObject, context: UUID, requestedAt: TimeInterval) {
+        membershipExpiryTask?.cancel()
+        membershipExpiryTask = nil
+        membershipCheckedAt = ProcessInfo.processInfo.systemUptime
+        let remaining = MembershipIdentityLease.duration(value) - max(0, ProcessInfo.processInfo.systemUptime - requestedAt)
+        let active = remaining > 0 && session != nil && context == localDataContext
+        membershipLeaseUntil = active ? ProcessInfo.processInfo.systemUptime + remaining : 0
+        if hasSVIPIdentity != active { hasSVIPIdentity = active }
+        guard active else { return }
+        membershipExpiryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+            guard !Task.isCancelled, let self, self.localDataContext == context else { return }
+            // 定时器已经完成，先解除引用，避免刷新新租约时取消正在执行的刷新自身。
+            self.membershipExpiryTask = nil
+            self.membershipLeaseUntil = 0
+            self.hasSVIPIdentity = false
+            // 到期立即让徽章失效；随后读取服务端，续期成功再恢复展示。
+            await self.refreshCloudAccount()
+        }
+    }
+}
+
 // MARK: - 官方云账号、权益与外部照片处理授权
 
 extension AppModel {
@@ -1267,7 +1481,7 @@ extension AppModel {
     var canUseAI: Bool {
         guard !changingAccount, !deletionPending else { return false }
         if !isCloudMode { return serverURL.isEmpty || deploymentChecked || serverDeploymentMode == "private" }
-        return cloudServerSelected && cloudReady && cloudAccessError == nil && session != nil && entitlements.flag("ai_food_recognition")
+        return cloudServerSelected && cloudReady && cloudAccessError == nil && session != nil && hasSVIPIdentity && entitlements.flag("ai_food_recognition")
             && ProcessInfo.processInfo.systemUptime < entitlementLeaseUntil && !cloudAIRevocationPending
     }
     private var cloudRevocationScope: String? {
@@ -1288,6 +1502,7 @@ extension AppModel {
     }
 
     private func clearCloudAccess() {
+        clearMembershipIdentity()
         cloudRefreshID = UUID()
         entitlementLeaseUntil = 0
         entitlements = [:]
@@ -1340,6 +1555,7 @@ extension AppModel {
         let address = serverURL
         let requestID = UUID()
         cloudRefreshID = requestID
+        var membershipVerified = false
         guard !address.isEmpty, address == UserDefaults.standard.string(forKey: "server_url") else { return }
         if let officialCloudURL, (try? ServerAddress.normalize(address)) != officialCloudURL {
             clearCloudAccess()
@@ -1377,9 +1593,17 @@ extension AppModel {
             let account = try await api.send("me").object ?? [:]
             try checkLocalContext(context)
             guard cloudRefreshID == requestID else { return }
+            guard account.text("user_id") == activeSession.userId else {
+                throw APIError(code: "IDENTITY_MISMATCH", message: "账号信息与当前登录身份不一致，请重新登录")
+            }
+            let rightsRequestedAt = ProcessInfo.processInfo.systemUptime
             let rights = try await api.send("me/entitlements").object ?? [:]
             try checkLocalContext(context)
-            guard cloudRefreshID == requestID else { return }
+            guard cloudRefreshID == requestID, serverURL == address,
+                  session?.userId == activeSession.userId, session?.instanceId == activeSession.instanceId else { return }
+            cloudAccount = account
+            applyMembershipIdentity(rights, context: context, requestedAt: rightsRequestedAt)
+            membershipVerified = true
             var consent = try await api.send("me/ai-consent").object ?? [:]
             try checkLocalContext(context)
             guard cloudRefreshID == requestID else { return }
@@ -1390,7 +1614,7 @@ extension AppModel {
             }
             var preferences: JSONObject = [:]
             var providerError: String?
-            if rights.flag("ai_food_recognition") {
+            if hasSVIPIdentity && rights.flag("ai_food_recognition") {
                 do { preferences = try await api.send("me/ai-preferences").object ?? [:] }
                 catch let error as APIError where error.code == "AI_UNAVAILABLE" { providerError = error.localizedDescription }
             }
@@ -1401,10 +1625,17 @@ extension AppModel {
             entitlements = rights
             cloudConsent = cloudRevocationScope.map { cloudRevocations.applyingLocalDenial(to: consent, scope: $0) } ?? consent
             cloudAI = preferences
-            entitlementLeaseUntil = ProcessInfo.processInfo.systemUptime + CloudEntitlementLease.duration(rights)
+            entitlementLeaseUntil = rightsRequestedAt + CloudEntitlementLease.duration(rights)
             cloudAccessError = providerError
         } catch {
             guard context == localDataContext, cloudRefreshID == requestID, serverURL == address else { return }
+            // 身份徽章可沿用同账号原已验证期限；临时故障不续时，AI 权限仍立即关闭。
+            if !membershipVerified {
+                if !hasSVIPIdentity || session == nil || ProcessInfo.processInfo.systemUptime >= membershipLeaseUntil
+                    || !MembershipIdentityLease.isTemporaryFailure(error) { clearMembershipIdentity() }
+            } else if MembershipIdentityLease.isIdentityRejection(error) {
+                clearMembershipIdentity()
+            }
             entitlementLeaseUntil = 0
             entitlements = [:]
             cloudAI = [:]

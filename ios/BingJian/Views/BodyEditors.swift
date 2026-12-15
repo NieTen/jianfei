@@ -161,16 +161,14 @@ struct ProfileEditorView: View {
     @State private var inches: Double?
     @State private var targetWeight: Double?
     @State private var weightUnit = WeightUnit.kg
-    @State private var loaded = false
+    @State private var loadedContext: UUID?
+    @State private var saving = false
     @State private var message: String?
 
     var body: some View {
         AppForm {
-            FormIntro(title: "你的节奏，由你设定", subtitle: "身体信息、个人目标与记录习惯，都可以在这里调整。", symbol: "person.crop.circle", color: Palette.teal)
-            Section("个人档案") {
-                FormField(title: "称呼") {
-                    TextField("称呼", text: $profile.displayName)
-                }
+            Section { NavigationLink("身体组成与围度") { MeasurementEditorView() } }
+            Section("身体信息") {
                 Toggle("填写出生日期", isOn: $useBirthday)
                 if useBirthday { DatePicker("生日", selection: $birthday, in: ...Date(), displayedComponents: .date) }
                 else { FormField(title: "年龄") { TextField("可留空", value: $profile.age, format: .number).keyboardType(.numberPad) } }
@@ -222,27 +220,9 @@ struct ProfileEditorView: View {
                 FormField(title: "实测单步长度 m，可留空") {
                     TextField("实测单步长度 m，可留空", value: $profile.stepLengthM, format: .number).keyboardType(.decimalPad)
                 }
-                Text("单步长度可用实测距离除以步数得到，用于缺少活动能量时的步行回退估算。").font(.caption).foregroundStyle(.secondary)
+                Text("单步长度可用实测距离除以步数得到，用于缺少活动能量时的步行估算；不填写时按身高估算。").font(.caption).foregroundStyle(.secondary)
             }
-            Section("常规餐次") {
-                Text("餐次调整从下一个统计日生效，历史日期沿用当天模板。").font(.caption).foregroundStyle(.secondary)
-                ForEach(MealTypes.all, id: \.self) { type in
-                    Toggle(MealTypes.name(type), isOn: Binding(
-                        get: { profile.routineMeals.contains(type) },
-                        set: { enabled in
-                            if enabled { profile.routineMeals.append(type) }
-                            else { profile.routineMeals.removeAll { $0 == type } }
-                        }
-                    ))
-                }
-            }
-            Section("单位与统计时间") {
-                Picker("本机体重单位", selection: Binding(get: { weightUnit }, set: { unit in
-                    targetWeight = targetWeight.map { weightUnit.converted($0, to: unit) }
-                    weightUnit = unit
-                })) { ForEach(WeightUnit.allCases) { Text($0.title).tag($0) } }
-                Text("伙伴数据也会转换为你的单位；伙伴看到的数据按他们自己的单位显示。")
-                    .font(.caption).foregroundStyle(.secondary)
+            Section("身高显示") {
                 Picker("身高单位", selection: Binding(get: { profile.heightUnit }, set: { unit in
                     if unit == "ft-in", let cm = profile.heightCm {
                         feet = floor(cm / 30.48)
@@ -252,27 +232,19 @@ struct ProfileEditorView: View {
                     }
                     profile.heightUnit = unit
                 })) { Text("厘米").tag("cm"); Text("英尺 / 英寸").tag("ft-in") }
-                Picker("能量单位", selection: $profile.energyUnit) { Text("kcal").tag("kcal"); Text("kJ").tag("kJ") }
-                Picker("统计时区", selection: $profile.timezone) {
-                    ForEach(TimeZone.knownTimeZoneIdentifiers, id: \.self) { Text($0).tag($0) }
-                }
-                Picker("一天开始时间", selection: $profile.dayStartMinutes) {
-                    ForEach(0..<24, id: \.self) { hour in Text(String(format: "%02d:00", hour)).tag(hour * 60) }
-                }
-                Text("挑战开始后双方或小组使用已确认的统计时区与日界线。").font(.caption).foregroundStyle(.secondary)
             }
             Section("适用模式") {
                 Toggle("使用记录模式", isOn: $profile.recordingOnly)
                 Text("未成年人、孕哺期、饮食障碍或需要专业管理时，请使用记录模式。该模式保留记录，关闭减脂消耗估算。").font(.caption).foregroundStyle(.secondary)
             }
         }
-        .navigationTitle("档案与目标")
+        .navigationTitle("身体档案")
         .toolbar {
-            ToolbarItem(placement: .confirmationAction) { Button("保存") { Task { await save() } } }
+            ToolbarItem(placement: .confirmationAction) { Button("保存") { Task { await save() } }.disabled(saving || loadedContext == nil) }
         }
         .task {
-            guard !loaded else { return }
-            loaded = true
+            guard loadedContext == nil else { return }
+            loadedContext = model.localDataContext
             profile = model.editableProfile
             goal = model.goal
             if let date = profile.birthDate { birthday = TimeFormat.window(date, timezone: profile.timezone)?.start ?? Date(); useBirthday = true }
@@ -284,13 +256,17 @@ struct ProfileEditorView: View {
                 inches = (cm - (feet ?? 0) * 30.48) / 2.54
             }
         }
+        .onChange(of: model.localDataContext) { _, _ in dismiss() }
         .alert("请检查档案", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
             Button("知道了", role: .cancel) {}
         } message: { Text(message ?? "") }
     }
 
     private func save() async {
-        guard !profile.routineMeals.isEmpty, goal.stepGoal > 0 else { message = "至少保留一个常规餐次，并填写有效步数目标"; return }
+        guard !saving, let context = loadedContext, context == model.localDataContext else { return }
+        saving = true
+        defer { saving = false }
+        guard goal.stepGoal > 0 else { message = "请填写有效的步数目标"; return }
         if profile.heightUnit == "ft-in", let feet { profile.heightCm = feet * 30.48 + (inches ?? 0) * 2.54 }
         if let height = profile.heightCm, height <= 0 || height > 300 { message = "请核对身高和单位"; return }
         if let length = profile.stepLengthM, length <= 0 || length > 2 { message = "请填写有效单步长度"; return }
@@ -298,9 +274,20 @@ struct ProfileEditorView: View {
         goal.targetWeightKg = targetWeight.map { weightUnit.kilograms(from: $0) }
         goal.endDate = TimeFormat.day(endDate, timezone: profile.timezone)
         do {
-            try await model.saveProfile(profile)
+            // 只写身体档案负责的字段，保留其他页面已经保存的昵称和记录偏好。
+            var updated = model.editableProfile
+            updated.heightCm = profile.heightCm
+            updated.heightUnit = profile.heightUnit
+            updated.birthDate = profile.birthDate
+            updated.age = profile.age
+            updated.sexForFormula = profile.sexForFormula
+            updated.activityFactor = profile.activityFactor
+            updated.stepLengthM = profile.stepLengthM
+            updated.recordingOnly = profile.recordingOnly
+            try await model.saveProfile(updated)
+            try model.checkLocalContext(context)
             try await model.saveGoal(goal)
-            model.setWeightUnit(weightUnit)
+            try model.checkLocalContext(context)
             dismiss()
         } catch { message = error.localizedDescription }
     }

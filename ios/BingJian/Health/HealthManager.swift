@@ -10,6 +10,8 @@ final class HealthManager: ObservableObject {
     @Published var status = "尚未读取健康数据"
     @Published private(set) var accessIssue: String?
     private var observers: [HKObserverQuery] = []
+    /// 本地身份下的健康读取起点；首次授权为当天，补取历史后提前到所选日期。
+    static let readStartKey = "health_read_start"
     var onUpdate: (() -> Void)?
     var onAccessIssue: (() -> Void)?
 
@@ -23,10 +25,8 @@ final class HealthManager: ObservableObject {
         catch { throw reportFailure(error) }
     }
 
-    private func authorizeAvailable() async throws {
-        guard HKHealthStore.isHealthDataAvailable() else {
-            throw APIError(code: "HEALTH_UNAVAILABLE", message: "当前设备无法读取健康数据")
-        }
+    /// 授权请求与状态查询共用同一组读取类型，新增类型后系统会重新视为“需要请求”。
+    private var readTypes: Set<HKObjectType> {
         var types: Set<HKObjectType> = Set(quantityIdentifiers.compactMap { HKQuantityType.quantityType(forIdentifier: $0) })
         for identifier in [HKQuantityTypeIdentifier.bodyMass, .height] {
             if let type = HKQuantityType.quantityType(forIdentifier: identifier) { types.insert(type) }
@@ -35,7 +35,23 @@ final class HealthManager: ObservableObject {
         if let birthday = HKCharacteristicType.characteristicType(forIdentifier: .dateOfBirth) { types.insert(birthday) }
         if let sex = HKCharacteristicType.characteristicType(forIdentifier: .biologicalSex) { types.insert(sex) }
         types.insert(HKObjectType.workoutType())
-        try await healthStore.requestAuthorization(toShare: [], read: types)
+        return types
+    }
+
+    /// 是否还需要弹出系统授权框。系统不会告知读取权限是否被拒绝，只能判断是否已询问过。
+    var isAvailable: Bool { HKHealthStore.isHealthDataAvailable() }
+
+    func needsAuthorizationRequest() async -> Bool {
+        guard HKHealthStore.isHealthDataAvailable(), accessIssue == nil else { return false }
+        let status = try? await healthStore.statusForAuthorizationRequest(toShare: [], read: readTypes)
+        return status == .shouldRequest
+    }
+
+    private func authorizeAvailable() async throws {
+        guard HKHealthStore.isHealthDataAvailable() else {
+            throw APIError(code: "HEALTH_UNAVAILABLE", message: "当前设备无法读取健康数据")
+        }
+        try await healthStore.requestAuthorization(toShare: [], read: readTypes)
         accessIssue = nil
         UserDefaults.standard.set(true, forKey: "health_enabled")
         installObservers()
@@ -76,8 +92,16 @@ final class HealthManager: ObservableObject {
         progress = 0
         defer { refreshing = false }
         let initial = try await store.metadata("health_initial_complete") == nil
-        let defaultStart = Calendar.current.date(byAdding: .month, value: -12, to: Date()) ?? Date()
-        let start = historyStart ?? defaultStart
+        // 默认只读取授权当天起的数据，避免首次开启时回填一年历史造成卡顿；
+        // 用户在“苹果健康 → 历史数据”主动补取时，才把读取起点提前到所选日期。
+        let today = TimeFormat.day(timezone: profile.timezone, startMinutes: profile.dayStartMinutes)
+        let todayStart = TimeFormat.window(today, timezone: profile.timezone, startMinutes: profile.dayStartMinutes)?.start
+            ?? Calendar.current.startOfDay(for: Date())
+        let savedStart = try await store.metadata(Self.readStartKey).flatMap(TimeFormat.parse)
+        var readStart = savedStart ?? todayStart
+        if let historyStart, historyStart < readStart { readStart = historyStart }
+        if savedStart != readStart { try await store.setMetadata(Self.readStartKey, value: TimeFormat.iso(readStart)) }
+        let start = historyStart ?? readStart
         var days = Set<String>()
         if initial || historyStart != nil {
             var calendar = Calendar(identifier: .gregorian)
@@ -224,7 +248,9 @@ final class HealthManager: ObservableObject {
             let options: HKStatisticsOptions = average ? .discreteAverage : .cumulativeSum
             let query = HKStatisticsQuery(quantityType: type,
                 quantitySamplePredicate: HKQuery.predicateForSamples(withStart: start, end: end), options: options) { _, result, error in
-                if let error { continuation.resume(throwing: error) }
+                // 体脂、静息心率等多数用户没有的数据会返回 errorNoData；按缺测返回 nil，不补零。
+                if let error, HealthAccessError.isNoData(error) { continuation.resume(returning: nil) }
+                else if let error { continuation.resume(throwing: error) }
                 else {
                     let quantity = average ? result?.averageQuantity() : result?.sumQuantity()
                     continuation.resume(returning: quantity?.doubleValue(for: unit))

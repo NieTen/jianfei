@@ -348,6 +348,10 @@ actor LocalDatabase {
         return page(rows, limit: size, after: after, before: before, cursor: { $0.cursor })
     }
 
+    func hasRecordVersionConflicts() throws -> Bool {
+        try query("SELECT EXISTS(SELECT 1 FROM conflicts)").first?[0] == "1"
+    }
+
     func conflictsPage(after: LocalPageCursor? = nil, before: LocalPageCursor? = nil,
                        limit: Int = 50) throws -> LocalPage<LocalConflictSummary> {
         let size = pageSize(limit)
@@ -490,10 +494,14 @@ actor LocalDatabase {
         }
     }
 
-    func resolve(_ conflict: SyncConflict, keepLocal: Bool, deviceId: String) throws {
+    func resolve(_ conflict: SyncConflict, keepLocal: Bool, deviceId: String, expectedLocal: AppRecord? = nil) throws {
         var createdFiles: [URL] = []
         do {
             try transaction {
+                guard let current = try self.conflict(conflict.id), current.local == (expectedLocal ?? conflict.local),
+                      current.remote == conflict.remote else {
+                    throw APIError(code: "RECORD_VERSION_CHANGED", message: "这条记录已有新的修改，请重新打开后选择要保留的内容")
+                }
                 var local = conflict.local
                 if keepLocal {
                     if conflict.remote?.deletedAt != nil || conflict.remote == nil {
@@ -566,6 +574,45 @@ actor LocalDatabase {
 
     func metadata(_ key: String) throws -> String? {
         try query("SELECT value FROM metadata WHERE key=?", [key]).first?[0]
+    }
+
+    func personalInformation() throws -> LocalPersonalInformation {
+        LocalPersonalInformation(avatarData: try metadata("personal_avatar_jpeg_v1").flatMap { Data(base64Encoded: $0) },
+                                 sex: try metadata("personal_sex_v1") ?? "unspecified",
+                                 revision: try metadata("personal_information_revision_v1") ?? "")
+    }
+
+    /// 普通同步只查修订号；保存或清空资料后才重新读取头像，避免反复解码。
+    func personalInformation(ifChangedSince revision: String?) throws -> LocalPersonalInformation? {
+        let current = try metadata("personal_information_revision_v1") ?? ""
+        guard revision != current else { return nil }
+        return try personalInformation()
+    }
+
+    /// 只更新昵称；从事务内最新 payload 合并，避免旧表单覆盖身高、年龄或未来生效的餐次。
+    func savePersonalInformation(displayName: String, sex: String, avatarData: Data?, avatarChanged: Bool,
+                                 deviceId: String) throws {
+        try transaction {
+            let now = Date()
+            let profiles = try query("SELECT document FROM records WHERE kind=? ORDER BY business_date DESC,id", ["profile"])
+                .compactMap { row -> AppRecord? in
+                    guard let data = row[0]?.data(using: .utf8) else { return nil }
+                    return try Codec.decoder().decode(AppRecord.self, from: data)
+                }.filter { $0.deletedAt == nil }
+                .sorted { ($0.businessDate, $0.updatedAt) > ($1.businessDate, $1.updatedAt) }
+            let current = profiles.first { (TimeFormat.parse($0.payload.text("effective_at")) ?? .distantPast) <= now }
+            var changes = profiles.filter { (TimeFormat.parse($0.payload.text("effective_at")) ?? .distantPast) > now }
+            if let current { changes.append(current) }
+            else { changes.append(try AppRecord(kind: "profile", day: TimeFormat.day(), value: BodyProfile())) }
+            for var record in changes where record.payload.text("display_name") != displayName {
+                record.payload["display_name"] = .string(displayName)
+                try RecordValidator.validate(record)
+                try saveValidated(record, deviceId: deviceId)
+            }
+            try setMetadata("personal_sex_v1", value: sex == "unspecified" ? nil : sex)
+            if avatarChanged { try setMetadata("personal_avatar_jpeg_v1", value: avatarData?.base64EncodedString()) }
+            try setMetadata("personal_information_revision_v1", value: UUID().uuidString)
+        }
     }
 
     func setMetadata(_ key: String, value: String?) throws {
@@ -807,6 +854,7 @@ actor LocalDatabase {
                 if table == "records", sqlite3_changes(connection) > 0 { recordsChanged() }
             }
             try execute("DELETE FROM metadata WHERE key!='bound_user'")
+            try setMetadata("personal_information_revision_v1", value: UUID().uuidString)
             try execute("DELETE FROM commands WHERE priority<100")
             try setMetadata("sync_cursor", value: nil)
             try setMetadata("health_disabled_after_delete", value: "true")
@@ -836,6 +884,18 @@ actor LocalDatabase {
                     }
                 }
                 var mealMappings: [String: String] = [:]
+                if let revision = contents.personalRestoreRevision,
+                   let info = contents.manifest["local_personal_info"]?.object {
+                    guard contents.manifest.text("user_id") == directory.lastPathComponent,
+                          revision == (try metadata("personal_information_revision_v1") ?? "") else {
+                        throw APIError(code: "MIGRATION_TARGET_CHANGED", message: "当前个人资料已变化，请重新选择本机版本")
+                    }
+                    for key in ["personal_sex_v1", "personal_avatar_jpeg_v1"] {
+                        let current = try metadata(key)
+                        if preferIncoming || current == nil { try setMetadata(key, value: info[key]?.string) }
+                    }
+                    try setMetadata("personal_information_revision_v1", value: UUID().uuidString)
+                }
                 var photoMappings: [String: String] = [:]
                 var importedMeals = Set<String>()
                 for original in contents.records {
@@ -919,16 +979,17 @@ actor LocalDatabase {
 
     /// 备份使用独立的只读连接。即使有大量记录或照片，状态页和写入仍可访问当前 actor。
     func createRecoverySnapshot(at root: URL, includePhotos: Bool, includeDeleted: Bool = false,
-                                allowMissingPhotos: Bool = false) async throws -> ArchiveContents {
+                                allowMissingPhotos: Bool = false, includeLocalPersonalInformation: Bool = false) async throws -> ArchiveContents {
         try await LocalSnapshotReader.read(directory: directory, destination: root, includePhotos: includePhotos,
-                                           includeDeleted: includeDeleted, allowMissingPhotos: allowMissingPhotos)
+                                           includeDeleted: includeDeleted, allowMissingPhotos: allowMissingPhotos,
+                                           includeLocalPersonalInformation: includeLocalPersonalInformation)
     }
 }
 
 /// 迁移和本机备份共用同一份业务快照，不读取凭据、权限缓存和待执行命令。
 enum LocalSnapshotReader {
     static func read(directory: URL, destination: URL, includePhotos: Bool, includeDeleted: Bool,
-                     allowMissingPhotos: Bool, requireUnbound: Bool = false) async throws -> ArchiveContents {
+                     allowMissingPhotos: Bool, requireUnbound: Bool = false, includeLocalPersonalInformation: Bool = false) async throws -> ArchiveContents {
         let work = Task.detached(priority: .utility) {
             var connection: OpaquePointer?
             let database = directory.appendingPathComponent("records.sqlite3")
@@ -984,9 +1045,22 @@ enum LocalSnapshotReader {
                         photos.append(ArchivePhoto(id: id, mealId: record.id, url: target))
                     }
                 }
-                return ArchiveContents(records: records, photos: photos, temporaryDirectory: destination,
-                    manifest: ["source_binding": .string(binding ?? "local:" + directory.lastPathComponent),
-                               "user_id": .string(directory.lastPathComponent), "missing_photo_ids": .array(missing.map(JSONValue.string))])
+                var manifest: JSONObject = ["source_binding": .string(binding ?? "local:" + directory.lastPathComponent),
+                    "user_id": .string(directory.lastPathComponent), "missing_photo_ids": .array(missing.map(JSONValue.string))]
+                if includeLocalPersonalInformation {
+                    let fields = try statement(connection, "SELECT key,value FROM metadata WHERE key IN ('personal_sex_v1','personal_avatar_jpeg_v1')")
+                    defer { sqlite3_finalize(fields) }
+                    var info: JSONObject = [:]
+                    var status = sqlite3_step(fields)
+                    while status == SQLITE_ROW {
+                        guard let key = sqlite3_column_text(fields, 0), let value = sqlite3_column_text(fields, 1) else { throw readError() }
+                        info[String(cString: key)] = .string(String(cString: value))
+                        status = sqlite3_step(fields)
+                    }
+                    guard status == SQLITE_DONE else { throw readError() }
+                    manifest["local_personal_info"] = .object(info)
+                }
+                return ArchiveContents(records: records, photos: photos, temporaryDirectory: destination, manifest: manifest)
             } catch {
                 try? files.removeItem(at: destination)
                 throw error

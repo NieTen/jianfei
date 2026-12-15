@@ -3,7 +3,7 @@ import Foundation
 /// 官方地址只来自构建配置；空值保留历史私有部署，非法非空值按云模式关闭 AI。
 enum CloudDeployment {
     // 仅为当前明确指定的内网部署放行 HTTP，其他云服务仍要求 HTTPS。
-    static let localHTTPServerURL = URL(string: "http://192.168.50.229:8000")!
+    static let localHTTPServerURL = URL(string: "http://192.168.50.146:8000")!
 
     static var configuredValue: String {
         let value = (Bundle.main.object(forInfoDictionaryKey: "BingJianCloudServerURL") as? String ?? "")
@@ -23,10 +23,36 @@ enum CloudDeployment {
 /// 权益只短期缓存用于展示；按服务端剩余时长计算，避免手机修改时钟延长资格。
 enum CloudEntitlementLease {
     static func duration(_ value: JSONObject) -> TimeInterval {
-        guard value.flag("ai_food_recognition"),
+        guard value.flag("ai_food_recognition") else { return 0 }
+        return MembershipIdentityLease.duration(value)
+    }
+}
+
+/// 会员身份与 AI 配额、处理方及照片授权无关；只认当前账号的会员等级和有效期。
+enum MembershipIdentityLease {
+    static func duration(_ value: JSONObject) -> TimeInterval {
+        guard value.text("tier").lowercased() == "svip",
               let serverTime = TimeFormat.parse(value.text("server_time")),
               let expiry = TimeFormat.parse(value.text("valid_until")) else { return 0 }
         return min(300, max(0, expiry.timeIntervalSince(serverTime)))
+    }
+
+    static func isIdentityRejection(_ error: Error) -> Bool {
+        guard let error = error as? APIError else { return false }
+        return error.httpStatus == 401 || ["AUTH_REQUIRED", "AUTH_EXPIRED", "DEVICE_REVOKED", "IDENTITY_MISMATCH",
+            "SESSION_CHANGED", "SVIP_REQUIRED"].contains(error.code)
+    }
+
+    static func isTemporaryFailure(_ error: Error) -> Bool {
+        guard !isIdentityRejection(error) else { return false }
+        if let error = error as? APIError {
+            if let status = error.httpStatus { return [408, 429].contains(status) || (500...599).contains(status) }
+            return error.code == "NETWORK" && error.retryable
+        }
+        guard let error = error as? URLError else { return false }
+        return [.timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
+                .dnsLookupFailed, .notConnectedToInternet, .resourceUnavailable,
+                .internationalRoamingOff, .callIsActive, .dataNotAllowed].contains(error.code)
     }
 }
 

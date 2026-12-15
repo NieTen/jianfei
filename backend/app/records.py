@@ -255,9 +255,11 @@ class RecordService:
                                         "deleted_at": None}, order=["-updated_at"], limit=1)
         completion = repo.find("entities", {"user_id": user_id, "kind": "daily_status", "business_date": day,
                                             "deleted_at": None}, order=["-updated_at"], limit=1)
+        workouts = repo.find("entities", {"user_id": user_id, "kind": "workout", "business_date": day, "deleted_at": None})
         health_value = json.loads(health[0]["payload"]) if health else {}
         completion_value = json.loads(completion[0]["payload"]) if completion else {}
-        result = energy_summary(day, profile, weight, [json.loads(row["payload"]) for row in meals], health_value, completion_value)
+        result = energy_summary(day, profile, weight, [json.loads(row["payload"]) for row in meals], health_value, completion_value,
+                                workouts=[json.loads(row["payload"]) for row in workouts])
         result.update({"weight_kg": weight, "has_weight_record": representative(today_weights) is not None,
                        "steps": health_value.get("steps"), "health": health_value,
                        "checked_in": completion_value.get("checked_in", False), "profile": profile})

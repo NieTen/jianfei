@@ -11,30 +11,28 @@ struct CloudAccountView: View {
     @State private var mergeLocal = false
     @State private var acceptedRules = false
     @State private var localSummary = ""
-    @State private var currentPassword = ""
-    @State private var newPassword = ""
-    @State private var newEmail = ""
-    @State private var changeEmailCode = ""
     @State private var busy = false
     @State private var changingIdentity = false
     @State private var operationID = UUID()
     @State private var message = ""
     @State private var error: String?
-    @State private var confirmLogoutAll = false
     @State private var deviceRecoveryNeeded = false
     @State private var deviceEmailCode = ""
 
     private var emailInput: String { email.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var newEmailInput: String { newEmail.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    init(mode: String = "login") { _mode = State(initialValue: mode) }
+
+    private var title: String { mode == "register" ? "注册账号" : mode == "reset" ? "找回密码" : "登录与注册" }
 
     var body: some View {
         AppForm {
-            FormIntro(title: "你的云端记录空间", subtitle: "基础记录可离线保存，登录后按你的选择同步。", symbol: "person.crop.circle", color: Palette.teal)
+            FormIntro(title: title, subtitle: "用自己的账号保留记录，也可以继续在本机使用。", symbol: "person.crop.circle", color: Palette.teal)
             if !model.cloudServerConfigured {
                 Section("官方云服务尚未启用") {
                     Text("当前版本尚未配置官方云服务。你可以继续离线记录，也可以使用已有的私有服务器。")
                     if !model.isCloudMode {
-                        NavigationLink("已有私有服务器与账号") { ConnectionSettingsView() }
+                        NavigationLink("私有服务器登录") { ConnectionSettingsView() }
                     }
                 }
             } else if !model.isCloudMode || !model.cloudServerSelected {
@@ -45,14 +43,19 @@ struct CloudAccountView: View {
                     }.buttonStyle(FilledActionStyle()).disabled(busy)
                 }
             } else if model.session != nil {
-                accountSections
+                Section("已登录") {
+                    LabeledContent("称呼", value: model.session?.displayName ?? "")
+                    Text("账号登录成功，可以返回继续记录。")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    NavigationLink("账号与隐私") { SecurityPrivacyView() }
+                }
             } else {
                 authenticationSections
             }
             if busy { Section { ProgressView("正在处理…") } }
             if !message.isEmpty { Section { Text(message).font(.subheadline) } }
         }
-        .navigationTitle("云端账号")
+        .navigationTitle(title)
         .task {
             if model.isCloudMode { await model.refreshCloudAccount() }
         }
@@ -77,13 +80,8 @@ struct CloudAccountView: View {
             displayName = ""
             emailCode = ""
             mergeLocal = false
-            currentPassword = ""
-            newPassword = ""
-            newEmail = ""
-            changeEmailCode = ""
             message = ""
             error = nil
-            confirmLogoutAll = false
             deviceRecoveryNeeded = false
             deviceEmailCode = ""
         }
@@ -92,20 +90,10 @@ struct CloudAccountView: View {
         .alert("账号操作未完成", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("知道了", role: .cancel) {}
         } message: { Text(error ?? "") }
-        .confirmationDialog("退出所有设备上的云端登录？本机记录会保留。", isPresented: $confirmLogoutAll, titleVisibility: .visible) {
-            Button("退出全部设备", role: .destructive) { run(changesIdentity: true) { try await model.logoutAll() } }
-            Button("取消", role: .cancel) {}
-        }
     }
 
     @ViewBuilder private var authenticationSections: some View {
-        Section(mode == "reset" ? "找回账号密码" : "注册或登录") {
-            if mode != "reset" {
-                Picker("账号操作", selection: $mode) {
-                    Text("登录").tag("login")
-                    Text("注册").tag("register")
-                }.pickerStyle(.segmented)
-            }
+        Section(mode == "reset" ? "找回账号密码" : mode == "register" ? "注册账号" : "登录账号") {
             FormField(title: "邮箱") {
                 TextField("用于登录和找回密码", text: $email)
                     .keyboardType(.emailAddress).textContentType(.username)
@@ -136,9 +124,9 @@ struct CloudAccountView: View {
                 }.disabled(emailInput.isEmpty)
             }
             if mode == "register" {
-                Text("云账号使用邮箱登录和找回密码。记录先保存到本机，开启个人同步后才上传；餐食照片同步、伙伴共享、AI 处理照片分别设置。你可以在数据管理中导出或删除自己的数据。")
+                Text("云账号使用邮箱登录和找回密码。记录先保存在本机，允许上传后才保存到账号；照片与伙伴共享分别授权。你可以随时管理授权、导出或删除数据。")
                     .font(.footnote).foregroundStyle(.secondary)
-                Toggle("我已阅读并同意云账号与同步规则", isOn: $acceptedRules)
+                Toggle("我已阅读并同意云账号与数据保存规则", isOn: $acceptedRules)
             }
             if mode != "reset", !localSummary.isEmpty {
                 Text(localSummary).font(.footnote)
@@ -170,92 +158,11 @@ struct CloudAccountView: View {
                     }
                 }.disabled(emailInput.isEmpty || password.isEmpty || deviceEmailCode.isEmpty)
             }
-            if mode == "reset" {
-                Button("返回登录") { mode = "login"; password = ""; emailCode = ""; message = "" }
-            } else {
-                Button("忘记密码") { mode = "reset"; password = ""; emailCode = ""; message = "" }
+            if mode == "login" {
+                NavigationLink("注册新账号") { CloudAccountView(mode: "register") }
+                NavigationLink("找回密码") { CloudAccountView(mode: "reset") }
             }
         }.disabled(busy)
-    }
-
-    @ViewBuilder private var accountSections: some View {
-        Section("当前账号") {
-            LabeledContent("称呼", value: model.cloudAccount.text("display_name", fallback: model.session?.displayName ?? ""))
-            LabeledContent("邮箱", value: model.cloudAccount.text("email", fallback: "尚未绑定邮箱"))
-            if !model.cloudReady { Text("账号状态尚未刷新，暂不开放需要在线确认的能力。").font(.caption).foregroundStyle(.secondary) }
-            Button("刷新账号状态") { run { await model.refreshCloudAccount() } }.disabled(busy)
-        }
-        Section("账号权益") {
-            LabeledContent("当前权益", value: model.entitlements.isEmpty ? "待核实" : model.entitlements.text("tier") == "svip" ? "SVIP" : "基础账号")
-            if let until = TimeFormat.parse(model.entitlements.text("valid_until")) {
-                LabeledContent("有效期至", value: until.formatted(date: .abbreviated, time: .shortened))
-            }
-            Text("体重、饮食、健康记录、趋势及个人同步均可继续使用。")
-                .font(.caption).foregroundStyle(.secondary)
-            if model.canUseAI {
-                NavigationLink("云端 AI 与照片处理授权") { AIConnectionEditorView() }
-                let quota = model.entitlements["quota"]?.object ?? [:]
-                if let remaining = quota.number("remaining") {
-                    LabeledContent("今日剩余识别次数", value: String(Int(remaining)))
-                }
-            } else {
-                Text(model.aiAccessMessage).font(.caption).foregroundStyle(.secondary)
-            }
-        }
-        Section("个人同步") {
-            Toggle("允许个人记录同步到云端", isOn: $model.syncEnabled)
-            Text("照片是否同步由每餐的照片开关决定；给伙伴共享仍需另行授权。")
-                .font(.caption).foregroundStyle(.secondary)
-            Text(model.syncStatus).font(.caption).foregroundStyle(.secondary)
-            Button("立即同步") { run { await model.sync() } }.disabled(busy || !model.syncEnabled)
-        }
-        if model.cloudConsent.flag("allowed") || model.cloudAIRevocationPending {
-            Section("照片处理授权") {
-                Text(model.cloudAIRevocationPending
-                     ? "本机已停止新的 AI 识别，撤回请求尚待服务器确认。联网刷新账号时会自动重试；确认前不能重新授权。"
-                     : "你已允许当前披露的 AI 处理方接收所选照片。撤回后不再提交新的外部识别。")
-                    .font(.caption).foregroundStyle(.secondary)
-                Button(model.cloudAIRevocationPending ? "重试撤回照片处理授权" : "撤回照片处理授权", role: .destructive) {
-                    run(success: { message = "照片处理授权已撤回。" }) {
-                        try await model.setCloudAIConsent(false)
-                    }
-                }.disabled(busy)
-            }
-        }
-        Section("账号安全") {
-            FormField(title: "当前密码") { SecureField("修改密码或邮箱时填写", text: $currentPassword).textContentType(.password) }
-            FormField(title: "新密码") { SecureField("至少 10 位", text: $newPassword).textContentType(.newPassword) }
-            Button("修改密码") {
-                let current = currentPassword, replacement = newPassword
-                run(changesIdentity: true, success: { currentPassword = ""; newPassword = ""; message = "密码已修改，请使用新密码重新登录。" }) {
-                    try await model.changeCloudPassword(currentPassword: current, newPassword: replacement)
-                }
-            }.disabled(currentPassword.isEmpty || newPassword.isEmpty)
-            FormField(title: "新邮箱") {
-                TextField("请输入新的邮箱", text: $newEmail).keyboardType(.emailAddress)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-            }
-            Button("向新邮箱发送验证码") {
-                let destination = newEmailInput, current = currentPassword
-                run(success: { message = "验证码请求已受理，请稍后查看新邮箱。" }) {
-                    try await model.sendCloudEmailChangeCode(email: destination, currentPassword: current)
-                }
-            }.disabled(newEmailInput.isEmpty || currentPassword.isEmpty)
-            FormField(title: "新邮箱验证码") {
-                TextField("请输入验证码", text: $changeEmailCode).textContentType(.oneTimeCode)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-            }
-            Button("确认修改邮箱") {
-                let destination = newEmailInput, code = changeEmailCode, current = currentPassword
-                run(success: { currentPassword = ""; newEmail = ""; changeEmailCode = ""; message = "邮箱已修改。" }) {
-                    try await model.changeCloudEmail(email: destination, code: code, currentPassword: current)
-                }
-            }.disabled(newEmailInput.isEmpty || currentPassword.isEmpty || changeEmailCode.isEmpty)
-        }.disabled(busy)
-        Section {
-            Button("退出当前登录", role: .destructive) { run(changesIdentity: true) { await model.logout() } }.disabled(busy)
-            Button("退出全部设备", role: .destructive) { confirmLogoutAll = true }.disabled(busy)
-        }
     }
 
     private func authenticate() {
@@ -304,9 +211,6 @@ struct CloudAccountView: View {
                 if changesIdentity {
                     password = ""
                     emailCode = ""
-                    currentPassword = ""
-                    newPassword = ""
-                    changeEmailCode = ""
                     mergeLocal = false
                 }
                 success()

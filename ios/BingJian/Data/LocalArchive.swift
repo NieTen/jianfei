@@ -14,6 +14,8 @@ struct ArchiveContents: Sendable {
     var photos: [ArchivePhoto]
     var temporaryDirectory: URL
     var manifest: JSONObject = [:]
+    /// 仅打开当前空间自己的加密版本时设置，外部导入包无权恢复本机个人资料。
+    var personalRestoreRevision: String?
 }
 
 enum LocalArchive {

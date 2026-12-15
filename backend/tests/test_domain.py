@@ -72,6 +72,37 @@ class EnergyTests(unittest.TestCase):
         self.assertFalse(result["intake_complete"])
         self.assertEqual(len(result["unrecorded_meals"]), 3)
 
+    def test_workout_energy_counts_when_health_active_missing(self):
+        profile = {"sex_for_formula": "male", "height_cm": 168, "age": 31, "timezone": "UTC"}
+        workouts = [{"activity_type": "骑行", "duration_minutes": 40, "energy_kcal": 300}]
+        result = energy_summary("2026-11-03", profile, 70, [], {}, {},
+                                datetime(2026, 11, 3, 12, tzinfo=timezone.utc), workouts=workouts)
+        self.assertEqual(result["active_kcal"], 300)
+        self.assertEqual(result["expenditure_kcal"], 1100)
+        self.assertEqual(result["method"], "workout_estimate")
+        self.assertEqual(result["workout_count"], 1)
+        self.assertEqual(result["workout_minutes"], 40)
+        # 已消耗 1100 + 剩余半天基础代谢 800 × 活动系数 1.2。
+        self.assertEqual(result["forecast_kcal"], 2060)
+
+    def test_steps_and_walking_workout_do_not_double_count(self):
+        profile = {"sex_for_formula": "male", "height_cm": 168, "age": 31, "timezone": "UTC"}
+        workouts = [{"activity_type": "步行", "duration_minutes": 30, "energy_kcal": 200},
+                    {"activity_type": "骑行", "duration_minutes": 20, "energy_kcal": 100}]
+        result = energy_summary("2026-11-03", profile, 70, [], {"steps": 10000}, {},
+                                datetime(2026, 11, 3, 12, tzinfo=timezone.utc), workouts=workouts)
+        # 未填步长按身高 0.414 倍：步数估算 243.432 大于步行记录 200，再加骑行 100。
+        self.assertEqual(result["active_kcal"], 343.432)
+        self.assertEqual(result["expenditure_kcal"], 1143.432)
+
+    def test_health_active_energy_is_not_added_to_workouts(self):
+        profile = {"sex_for_formula": "male", "height_cm": 168, "age": 31, "timezone": "UTC"}
+        workouts = [{"activity_type": "跑步", "duration_minutes": 35, "energy_kcal": 400}]
+        result = energy_summary("2026-11-03", profile, 70, [], {"active_kcal": 150}, {},
+                                datetime(2026, 11, 3, 12, tzinfo=timezone.utc), workouts=workouts)
+        self.assertEqual(result["active_kcal"], 400)
+        self.assertEqual(result["expenditure_kcal"], 1200)
+
     def test_latest_weight_ignores_old_representative_flag(self):
         values = [{"measured_at": "2026-11-03T08:00:00Z", "weight_kg": 70, "representative": True},
                   {"measured_at": "2026-11-03T18:00:00Z", "weight_kg": 71}]

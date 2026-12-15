@@ -220,6 +220,7 @@ struct APIError: Error, LocalizedError, Sendable {
     var message: String
     var retryable: Bool = false
     var fieldErrors: [String: String] = [:]
+    var httpStatus: Int? = nil
     var errorDescription: String? {
         ([message] + fieldErrors.keys.sorted().compactMap { fieldErrors[$0] }).joined(separator: "\n")
     }
